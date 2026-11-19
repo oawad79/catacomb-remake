@@ -1,0 +1,22 @@
+[package]
+name = "catacomb-dos"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ash = { version = "0.38.0", features = ["loaded"] }
+ash-window = "0.13.0"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+cpal = "0.17.3"
+font8x8 = "0.3.1"
+raw-window-handle = "0.6.2"
+serde_json = "1.0.145"
+winit = "0.30.13"
+
+# The tile painter does a lot of per-pixel work at start-up and the simulation
+# runs every frame; unoptimised debug builds feel noticeably sluggish.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

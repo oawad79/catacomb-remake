@@ -1,0 +1,995 @@
+//! Builds the frame as a flat list of textured quads in virtual 640x400 space.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::art::*;
+use crate::game::{BODY_MAX, EffectKind, Game, Mode, TitleRow, VIRTUAL_H, VIRTUAL_W};
+use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+pub const ATTR_DESC: [ash::vk::VertexInputAttributeDescription; 3] = [
+    ash::vk::VertexInputAttributeDescription {
+        binding: 0,
+        location: 0,
+        format: ash::vk::Format::R32G32_SFLOAT,
+        offset: 0,
+    },
+    ash::vk::VertexInputAttributeDescription {
+        binding: 0,
+        location: 1,
+        format: ash::vk::Format::R32G32_SFLOAT,
+        offset: 8,
+    },
+    ash::vk::VertexInputAttributeDescription {
+        binding: 0,
+        location: 2,
+        format: ash::vk::Format::R32G32B32A32_SFLOAT,
+        offset: 16,
+    },
+];
+
+pub struct Batch {
+    pub atlas: Vec<Vertex>,
+    pub font: Vec<Vertex>,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Batch {
+            atlas: Vec::with_capacity(8192),
+            font: Vec::with_capacity(4096),
+        }
+    }
+}
+
+fn push_quad(
+    dst: &mut Vec<Vertex>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    color: [f32; 4],
+) {
+    let v = [
+        Vertex {
+            pos: [x, y],
+            uv: [uv0[0], uv0[1]],
+            color,
+        },
+        Vertex {
+            pos: [x + w, y],
+            uv: [uv1[0], uv0[1]],
+            color,
+        },
+        Vertex {
+            pos: [x + w, y + h],
+            uv: [uv1[0], uv1[1]],
+            color,
+        },
+        Vertex {
+            pos: [x, y],
+            uv: [uv0[0], uv0[1]],
+            color,
+        },
+        Vertex {
+            pos: [x + w, y + h],
+            uv: [uv1[0], uv1[1]],
+            color,
+        },
+        Vertex {
+            pos: [x, y + h],
+            uv: [uv0[0], uv1[1]],
+            color,
+        },
+    ];
+    dst.extend_from_slice(&v);
+}
+
+impl Batch {
+    pub fn clear(&mut self) {
+        self.atlas.clear();
+        self.font.clear();
+    }
+
+    pub fn cell(&mut self, x: f32, y: f32, w: f32, h: f32, cell: u32, color: [f32; 4]) {
+        let (uv0, uv1) = cell_uv(cell);
+        push_quad(&mut self.atlas, x, y, w, h, uv0, uv1, color);
+    }
+
+    /// Draw a monster frame from the atlas's 40x40 cell region. The padded cell
+    /// is drawn at 2x scale (80 virtual pixels) centred on the creature; the
+    /// sprite itself sits centred inside the cell at its native size.
+    pub fn monster_cell(&mut self, x: f32, y: f32, frame: u32, color: [f32; 4]) {
+        let (uv0, uv1) = monster_cell_uv(frame);
+        let size = MON_CELL as f32 * 2.0;
+        push_quad(&mut self.atlas, x, y, size, size, uv0, uv1, color);
+    }
+
+    pub fn text(&mut self, x: f32, y: f32, size: f32, s: &str, color: [f32; 4]) {
+        let mut cx = x;
+        for ch in s.chars() {
+            let code = (ch as u32).clamp(32, 127);
+            if code != 32 {
+                let (uv0, uv1) = font_uv(code);
+                push_quad(
+                    &mut self.font,
+                    cx,
+                    y,
+                    8.0 * size,
+                    8.0 * size,
+                    uv0,
+                    uv1,
+                    color,
+                );
+            }
+            cx += 8.0 * size;
+        }
+    }
+
+    pub fn text_center(&mut self, cx: f32, y: f32, size: f32, s: &str, color: [f32; 4]) {
+        let w = s.chars().count() as f32 * 8.0 * size;
+        self.text(cx - w * 0.5, y, size, s, color);
+    }
+
+    /// Centred text with a drop shadow, for headlines over busy backdrops.
+    pub fn text_center_shadow(&mut self, cx: f32, y: f32, size: f32, s: &str, color: [f32; 4]) {
+        let w = s.chars().count() as f32 * 8.0 * size;
+        let x = cx - w * 0.5;
+        let off = (size * 0.75).max(1.0);
+        self.text(x + off, y + off, size, s, [0.0, 0.0, 0.0, 0.8]);
+        self.text(x, y, size, s, color);
+    }
+}
+
+fn shade(v: f32) -> [f32; 4] {
+    [v, v, v, 1.0]
+}
+
+pub fn build(game: &Game, b: &mut Batch) {
+    b.clear();
+
+    if game.splash {
+        draw_splash(game, b);
+        if game.confirm_quit {
+            draw_confirm_quit(game, b);
+        }
+        return;
+    }
+
+    match game.mode {
+        Mode::Title => draw_title(game, b),
+        _ => draw_world(game, b),
+    }
+
+    match game.mode {
+        Mode::LevelComplete => {
+            b.font.clear();
+            solid_panel(b, 110.0, 140.0, 420.0, 120.0);
+            b.text_center(VIRTUAL_W * 0.5, 152.0, 2.0, "LEVEL COMPLETE", YELLOW_F);
+            let s = format!("LEVEL {} CLEARED", game.level_index + 1);
+            b.text_center(VIRTUAL_W * 0.5, 182.0, 1.0, &s, WHITE_F);
+            if let Some(next) = game.next_level {
+                if next != game.level_index + 1 && next < crate::level::LEVEL_COUNT {
+                    let s = format!("WARP TO LEVEL {}", next + 1);
+                    b.text_center(VIRTUAL_W * 0.5, 198.0, 1.0, &s, CYAN_F);
+                    let s = format!("SCORE  {:06}", game.score);
+                    b.text_center(VIRTUAL_W * 0.5, 210.0, 1.0, &s, WHITE_F);
+                } else {
+                    let s = format!("SCORE  {:06}", game.score);
+                    b.text_center(VIRTUAL_W * 0.5, 198.0, 1.0, &s, WHITE_F);
+                }
+            } else {
+                let s = format!("SCORE  {:06}", game.score);
+                b.text_center(VIRTUAL_W * 0.5, 198.0, 1.0, &s, WHITE_F);
+            }
+            b.text_center(
+                VIRTUAL_W * 0.5,
+                228.0,
+                1.0,
+                "PRESS FIRE TO CONTINUE",
+                LGRAY_F,
+            );
+        }
+        Mode::Dead => {
+            b.font.clear();
+            solid_panel(b, 140.0, 140.0, 360.0, 120.0);
+            b.text_center(VIRTUAL_W * 0.5, 152.0, 2.0, "YOU DIED", RED_F);
+            let s = format!("SCORE  {:06}", game.score);
+            b.text_center(VIRTUAL_W * 0.5, 184.0, 1.0, &s, WHITE_F);
+            b.text_center(
+                VIRTUAL_W * 0.5,
+                200.0,
+                1.0,
+                "THE CATACOMBS CLAIM ANOTHER",
+                LGRAY_F,
+            );
+            b.text_center(VIRTUAL_W * 0.5, 224.0, 1.0, "PRESS FIRE", LGRAY_F);
+        }
+        Mode::Victory => {
+            b.font.clear();
+            solid_panel(b, 90.0, 110.0, 460.0, 180.0);
+            b.text_center(VIRTUAL_W * 0.5, 122.0, 3.0, "THE END", YELLOW_F);
+            b.text_center(
+                VIRTUAL_W * 0.5,
+                168.0,
+                1.0,
+                "GLAD YOU COULD MAKE IT",
+                LGRAY_F,
+            );
+            let s = format!("FINAL SCORE  {:06}", game.score);
+            b.text_center(VIRTUAL_W * 0.5, 190.0, 1.0, &s, WHITE_F);
+            let s = format!(
+                "TIME  {:.1} MIN   KILLS  {}",
+                game.total_time / 60.0,
+                game.kills
+            );
+            b.text_center(VIRTUAL_W * 0.5, 206.0, 1.0, &s, LGRAY_F);
+            b.text_center(VIRTUAL_W * 0.5, 254.0, 1.0, "PRESS FIRE", LGRAY_F);
+        }
+        _ => {}
+    }
+
+    if game.attract {
+        // Match the original's "--- DEMO --- / SPACE TO START" caption.
+        b.cell(
+            0.0,
+            VIRTUAL_H - 24.0,
+            VIRTUAL_W,
+            24.0,
+            CELL_BLACK,
+            [0.0, 0.0, 0.0, 0.85],
+        );
+        let a = 0.6 + (game.time * 3.0).sin() * 0.15;
+        b.text_center(
+            VIRTUAL_W * 0.5,
+            VIRTUAL_H - 18.0,
+            1.0,
+            "DEMO  -  PRESS FIRE TO PLAY",
+            [1.0, 1.0, 0.45, a],
+        );
+    }
+
+    if game.flash > 0.01 {
+        let a = game.flash.min(1.0) * 0.6;
+        b.cell(
+            0.0,
+            0.0,
+            VIRTUAL_W,
+            VIRTUAL_H,
+            CELL_WHITE,
+            [1.0, 1.0, 1.0, a],
+        );
+    }
+
+    if game.confirm_quit {
+        draw_confirm_quit(game, b);
+    }
+}
+
+/// Drawn last so the confirmation stays readable over every mode, including
+/// the splash and the death/level-complete panels. The splash asks before
+/// closing the window; other modes ask before abandoning the run.
+fn draw_confirm_quit(game: &Game, b: &mut Batch) {
+    let exit_game = game.splash || game.mode == Mode::Title;
+    let heading = if exit_game {
+        "EXIT THE GAME?"
+    } else {
+        "RETURN TO MAIN MENU?"
+    };
+    let detail = if exit_game {
+        "THE CATACOMBS WILL BE CLOSED"
+    } else {
+        "CURRENT RUN PROGRESS WILL BE LOST"
+    };
+    // Text is drawn in a second pass after every atlas quad, so the menu
+    // lettering underneath would otherwise render on top of this dialog.
+    // Drop those quads and use an opaque fill for the modal panel itself.
+    b.font.clear();
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 0.88],
+    );
+    solid_panel(b, 100.0, 150.0, VIRTUAL_W - 200.0, 112.0);
+    b.text_center_shadow(VIRTUAL_W * 0.5, 166.0, 2.0, heading, YELLOW_F);
+    b.text_center(VIRTUAL_W * 0.5, 202.0, 1.0, detail, [0.72, 0.72, 0.78, 1.0]);
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        228.0,
+        1.0,
+        "ENTER / FIRE - YES     ESC - NO",
+        CYAN_F,
+    );
+}
+
+// Friendly colour constants for the batch API.
+const WHITE_F: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+const LGRAY_F: [f32; 4] = [0.72, 0.72, 0.75, 1.0];
+const YELLOW_F: [f32; 4] = [1.0, 1.0, 0.35, 1.0];
+const RED_F: [f32; 4] = [0.9, 0.2, 0.2, 1.0];
+const CYAN_F: [f32; 4] = [0.4, 1.0, 1.0, 1.0];
+
+fn panel(b: &mut Batch, x: f32, y: f32, w: f32, h: f32) {
+    b.cell(x, y, w, h, CELL_BLACK, [0.0, 0.0, 0.0, 0.86]);
+    panel_border(b, x, y, w, h);
+}
+
+/// Like [`panel`], but with a fully opaque interior for modal dialogs.
+fn solid_panel(b: &mut Batch, x: f32, y: f32, w: f32, h: f32) {
+    b.cell(x, y, w, h, CELL_BLACK, [0.0, 0.0, 0.0, 1.0]);
+    panel_border(b, x, y, w, h);
+}
+
+fn panel_border(b: &mut Batch, x: f32, y: f32, w: f32, h: f32) {
+    b.cell(x, y, w, 2.0, CELL_WHITE, [0.45, 0.45, 0.5, 1.0]);
+    b.cell(x, y + h - 2.0, w, 2.0, CELL_WHITE, [0.45, 0.45, 0.5, 1.0]);
+    b.cell(x, y, 2.0, h, CELL_WHITE, [0.45, 0.45, 0.5, 1.0]);
+    b.cell(x + w - 2.0, y, 2.0, h, CELL_WHITE, [0.45, 0.45, 0.5, 1.0]);
+}
+
+fn draw_world(game: &Game, b: &mut Batch) {
+    let shake_x = if game.shake > 0.0 {
+        (game.time * 91.0).sin() * game.shake * 5.0
+    } else {
+        0.0
+    };
+    let shake_y = if game.shake > 0.0 {
+        (game.time * 113.0).cos() * game.shake * 5.0
+    } else {
+        0.0
+    };
+    let ox = -game.cam.0 + shake_x;
+    let oy = -game.cam.1 + shake_y;
+
+    let x0 = (game.cam.0 / 16.0).floor() as i32 - 1;
+    let y0 = (game.cam.1 / 16.0).floor() as i32 - 1;
+    let x1 = x0 + (VIRTUAL_W / 16.0) as i32 + 3;
+    let y1 = y0 + (VIRTUAL_H / 16.0) as i32 + 3;
+
+    let (px, py) = (game.player.x, game.player.y);
+    let (bx0, by0, bx1, by1) = game.level.bounds;
+
+    // ---- floor layer ----
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            if tx < bx0 || ty < by0 || tx > bx1 || ty > by1 {
+                continue;
+            }
+            let t = game.level.tile(tx, ty);
+            let sx = tx as f32 * 16.0 + ox;
+            let sy = ty as f32 * 16.0 + oy;
+            // Scatter the floor variants with a hash so they do not form a
+            // visible diagonal lattice across the map.
+            let variant = (Canvas::hash(tx, ty, 0x51ed) >> 4) & 3;
+            let dist = ((tx as f32 + 0.5 - px).powi(2) + (ty as f32 + 0.5 - py).powi(2)).sqrt();
+            let light = (1.02 - dist * 0.012).clamp(0.80, 1.0);
+            b.cell(sx, sy, 16.0, 16.0, CELL_FLOOR + variant, shade(light));
+
+            if let Some(kind) = Level::item_kind(t) {
+                b.cell(
+                    sx,
+                    sy,
+                    16.0,
+                    16.0,
+                    CELL_ITEM + kind as u32,
+                    shade(light.max(0.85)),
+                );
+            }
+        }
+    }
+
+    // ---- wall layer ----
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            if tx < bx0 || ty < by0 || tx > bx1 || ty > by1 {
+                continue;
+            }
+            let t = game.level.tile(tx, ty);
+            if !Level::is_solid_tile(t) {
+                continue;
+            }
+            let sx = tx as f32 * 16.0 + ox;
+            let sy = ty as f32 * 16.0 + oy;
+            let dist = ((tx as f32 + 0.5 - px).powi(2) + (ty as f32 + 0.5 - py).powi(2)).sqrt();
+            let light = (1.04 - dist * 0.010).clamp(0.88, 1.0);
+            let cell = wall_cell(t);
+            // Drop shadow toward the viewer for a hint of height.
+            b.cell(
+                sx,
+                sy + 13.0,
+                16.0,
+                5.0,
+                CELL_BLACK,
+                [0.0, 0.0, 0.0, 0.34 * light],
+            );
+            b.cell(sx, sy, 16.0, 16.0, cell, shade(light));
+        }
+    }
+
+    // ---- goals: 2x2 portals drawn above the walls so they never hide ----
+    let pulse = 0.86 + (game.time * 3.0).sin() * 0.06;
+    for g in &game.level.goals {
+        if g.x < x0 - 2 || g.x > x1 || g.y < y0 - 2 || g.y > y1 {
+            continue;
+        }
+        let sx = g.x as f32 * 16.0 + ox;
+        let sy = g.y as f32 * 16.0 + oy;
+        let cell = if g.secret { CELL_SECRET } else { CELL_TELEPORT };
+        b.cell(sx - 8.0, sy - 8.0, 32.0, 32.0, cell, shade(pulse));
+    }
+
+    // ---- entities, sorted by depth ----
+    let mut drawables: Vec<(f32, EntityRef)> = Vec::new();
+    for (i, m) in game.monsters.iter().enumerate() {
+        if m.hp <= 0 && m.dead_timer <= 0.0 {
+            continue;
+        }
+        drawables.push((m.y, EntityRef::Monster(i)));
+    }
+    for (i, s) in game.shots.iter().enumerate() {
+        drawables.push((s.y, EntityRef::Shot(i)));
+    }
+    for (i, e) in game.effects.iter().enumerate() {
+        drawables.push((e.y, EntityRef::Effect(i)));
+    }
+    drawables.push((game.player.y, EntityRef::Player));
+    drawables.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (_, ent) in drawables {
+        match ent {
+            EntityRef::Monster(i) => {
+                let m = &game.monsters[i];
+                // The original object tables give walking monsters four
+                // directions and four stages, indexed `dir * 4 + stage`. The
+                // guns have a single frame. The sprite art is lifted from the
+                // shareware CATACOMB.EXE character set.
+                let idx = if m.is_turret() {
+                    0
+                } else {
+                    (m.dir & 3) * 4 + (m.stage & 3)
+                } as usize;
+                let cell = monster_frame_index(m.kind, idx);
+                let base = if m.hp <= 0 { 0.35 } else { 1.0 };
+                let tint = if m.hurt > 0.15 {
+                    [1.0, 0.5, 0.5, 1.0]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                // The padded 40x40 cell is drawn at 2x (80 virtual pixels)
+                // centred on the creature; the opaque sprite inside it keeps
+                // its native size (size * 8 pixels, doubled).
+                b.monster_cell(
+                    m.x * 16.0 - MON_CELL as f32 + ox,
+                    m.y * 16.0 - MON_CELL as f32 + oy,
+                    cell,
+                    [tint[0] * base, tint[1] * base, tint[2] * base, 1.0],
+                );
+                if m.hp > 0 && m.max_hp > 3 {
+                    let frac = (m.hp as f32 / m.max_hp as f32).clamp(0.0, 1.0);
+                    let size = m.size as f32 * 16.0;
+                    let bx = m.x * 16.0 - size * 0.5 + ox;
+                    let by = m.y * 16.0 - size * 0.5 - 4.0 + oy;
+                    b.cell(bx, by, size, 2.0, CELL_BLACK, [0.0, 0.0, 0.0, 1.0]);
+                    b.cell(bx, by, size * frac, 2.0, CELL_WHITE, [0.9, 0.2, 0.2, 1.0]);
+                }
+            }
+            EntityRef::Shot(i) => {
+                let s = &game.shots[i];
+                // The original's `shot` is one 8x8 char and `bigshot` is 2x2,
+                // drawn at the object's char coordinates. At our 2x scale
+                // that is a 16px and a 32px quad, centred on (s.x, s.y).
+                let (cell, size) = if s.hostile {
+                    (CELL_ENEMY_SHOT, 9.0)
+                } else if s.big {
+                    (CELL_SUPER_SHOT + s.dir * 2 + (s.stage & 1), 32.0)
+                } else {
+                    (CELL_SHOT + s.dir * 2 + (s.stage & 1), 16.0)
+                };
+                b.cell(
+                    s.x * 16.0 - size * 0.5 + ox,
+                    s.y * 16.0 - size * 0.5 + oy,
+                    size,
+                    size,
+                    cell,
+                    WHITE_F,
+                );
+            }
+            EntityRef::Effect(i) => {
+                let e = &game.effects[i];
+                let frac = (e.life / e.max_life).clamp(0.0, 1.0);
+                let cell = match e.kind {
+                    EffectKind::Spark => CELL_SPARK,
+                    EffectKind::Blood => CELL_BLOOD,
+                    EffectKind::Boom => CELL_BOOM,
+                    EffectKind::Flame => CELL_FLAME,
+                };
+                let size = 16.0 * e.size * (1.0 + (1.0 - frac) * 0.6);
+                b.cell(
+                    e.x * 16.0 - size * 0.5 + ox,
+                    e.y * 16.0 - size * 0.5 + oy,
+                    size,
+                    size,
+                    cell,
+                    [1.0, 1.0, 1.0, frac],
+                );
+            }
+            EntityRef::Player => {
+                let p = &game.player;
+                // Shared with shot spawning so a missile always leaves in the
+                // same direction the wizard is drawn facing.
+                let dir = p.facing_dir();
+                let walk_frame = (p.walk as i32) & 1;
+                let stage = if p.hurt > 0.0 {
+                    3
+                } else if p.attack > 0.0 {
+                    2
+                } else {
+                    walk_frame as u32
+                };
+                let bob = (p.bob * 1.7).sin();
+                let tint = if p.invuln > 0.0 && (game.time * 20.0) as i32 % 2 == 0 {
+                    [1.0, 1.0, 1.0, 0.45]
+                } else {
+                    WHITE_F
+                };
+                b.cell(
+                    p.x * 16.0 - 16.0 + ox,
+                    p.y * 16.0 - 16.0 + oy + bob,
+                    32.0,
+                    32.0,
+                    CELL_PLAYER + dir * 4 + stage,
+                    tint,
+                );
+            }
+        }
+    }
+
+    draw_hud(game, b);
+}
+
+enum EntityRef {
+    Player,
+    Monster(usize),
+    Shot(usize),
+    Effect(usize),
+}
+
+fn wall_cell(t: u8) -> u32 {
+    if t < 0x80 {
+        // Engraved letter.
+        if (b'a'..=b'z').contains(&t) {
+            return CELL_LETTER + (t - b'a') as u32;
+        }
+        return CELL_WALL;
+    }
+    if Level::is_breakable(t) {
+        return CELL_CRACK + (t - T_CRACKED_FIRST) as u32;
+    }
+    if t == T_DOOR_V {
+        return CELL_DOOR_V;
+    }
+    if t == T_DOOR_H {
+        return CELL_DOOR_H;
+    }
+    if (T_WALL_FIRST..=T_WALL_LAST).contains(&t) {
+        return CELL_WALL + (t - T_WALL_FIRST) as u32;
+    }
+    CELL_WALL + 5
+}
+
+fn draw_hud(game: &Game, b: &mut Batch) {
+    let p = &game.player;
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        crate::game::HUD_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 0.78],
+    );
+    b.cell(
+        0.0,
+        crate::game::HUD_H - 2.0,
+        VIRTUAL_W,
+        2.0,
+        CELL_WHITE,
+        [0.35, 0.35, 0.4, 1.0],
+    );
+
+    // Row one.
+    b.text(
+        6.0,
+        3.0,
+        1.0,
+        &format!("LV {:02}", game.level_index + 1),
+        CYAN_F,
+    );
+    b.text(70.0, 3.0, 1.0, &format!("SCORE {:06}", game.score), WHITE_F);
+    b.text(
+        200.0,
+        3.0,
+        1.0,
+        &format!("TOP {:06}", game.best.max(game.score)),
+        LGRAY_F,
+    );
+    b.text(
+        340.0,
+        3.0,
+        1.0,
+        &format!("K {} P {} B {} N {}", p.keys, p.potions, p.bolts, p.nukes),
+        [0.9, 0.85, 0.6, 1.0],
+    );
+    b.text(
+        560.0,
+        3.0,
+        1.0,
+        &format!("T {}", p.treasure),
+        [1.0, 0.9, 0.4, 1.0],
+    );
+
+    // Row two: meters.
+    b.text(6.0, 15.0, 1.0, "BODY", LGRAY_F);
+    meter(
+        b,
+        42.0,
+        15.0,
+        110.0,
+        (p.body / BODY_MAX).clamp(0.0, 1.0),
+        [0.25, 0.85, 0.3, 1.0],
+    );
+
+    b.text(170.0, 15.0, 1.0, "SHOT", LGRAY_F);
+    let full = p.power >= 0.999;
+    let col = if full {
+        [1.0, 0.4, 1.0, 1.0]
+    } else {
+        [0.35, 0.75, 1.0, 1.0]
+    };
+    meter(b, 206.0, 15.0, 110.0, p.power, col);
+
+    if game.mode == Mode::Playing {
+        b.text(
+            340.0,
+            15.0,
+            1.0,
+            &format!("TIME {:5.1}", game.time),
+            [0.6, 0.65, 0.7, 1.0],
+        );
+    }
+
+    if game.message_t > 0.0 && !game.message.is_empty() {
+        let a = (game.message_t / 0.6).clamp(0.0, 1.0);
+        let w = game.message.chars().count() as f32 * 8.0;
+        b.cell(
+            VIRTUAL_W * 0.5 - w * 0.5 - 6.0,
+            VIRTUAL_H - 46.0,
+            w + 12.0,
+            14.0,
+            CELL_BLACK,
+            [0.0, 0.0, 0.0, 0.6 * a],
+        );
+        b.text_center(
+            VIRTUAL_W * 0.5,
+            VIRTUAL_H - 43.0,
+            1.0,
+            &game.message,
+            [1.0, 0.95, 0.6, a],
+        );
+    }
+}
+
+fn meter(b: &mut Batch, x: f32, y: f32, w: f32, frac: f32, color: [f32; 4]) {
+    b.cell(x, y, w, 7.0, CELL_BLACK, [0.1, 0.1, 0.1, 1.0]);
+    b.cell(x, y, w, 1.0, CELL_WHITE, [0.25, 0.25, 0.3, 1.0]);
+    b.cell(x, y + 6.0, w, 1.0, CELL_WHITE, [0.25, 0.25, 0.3, 1.0]);
+    let fill = (w - 2.0) * frac.clamp(0.0, 1.0);
+    if fill > 0.0 {
+        b.cell(x + 1.0, y + 1.0, fill, 5.0, CELL_WHITE, color);
+    }
+}
+
+/// Opening splash, drawn exactly once until the first key or click. It uses the
+/// same EGA stone and extracted sprites as the game so it reads as part of the
+/// original, not as a separate launcher window.
+fn draw_splash(game: &Game, b: &mut Batch) {
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.01, 0.01, 0.03, 1.0],
+    );
+    for ty in 0..(VIRTUAL_H / 16.0) as i32 {
+        for tx in 0..(VIRTUAL_W / 16.0) as i32 {
+            let v = ((tx * 3 + ty * 5) % 7) as u32;
+            let d =
+                (((tx as f32 - 20.0).powi(2) + (ty as f32 - 10.0).powi(2)).sqrt() * 0.02).min(0.5);
+            let l = ((1.0 - d) * 0.8).clamp(0.2, 0.72);
+            b.cell(
+                tx as f32 * 16.0,
+                ty as f32 * 16.0,
+                16.0,
+                16.0,
+                CELL_WALL + v,
+                [l, l, l * 1.04, 1.0],
+            );
+        }
+    }
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 0.55],
+    );
+
+    // Carved double border around the whole splash.
+    panel(b, 18.0, 16.0, VIRTUAL_W - 36.0, VIRTUAL_H - 32.0);
+    b.cell(
+        24.0,
+        22.0,
+        VIRTUAL_W - 48.0,
+        1.0,
+        CELL_WHITE,
+        [0.32, 0.28, 0.2, 1.0],
+    );
+    b.cell(
+        24.0,
+        VIRTUAL_H - 23.0,
+        VIRTUAL_W - 48.0,
+        1.0,
+        CELL_WHITE,
+        [0.32, 0.28, 0.2, 1.0],
+    );
+
+    let pulse = 0.78 + (game.time * 2.2).sin() * 0.22;
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        48.0,
+        1.0,
+        "A VULKAN TRIBUTE TO THE 1989 CLASSIC",
+        [0.72, 0.74, 0.8, 1.0],
+    );
+    b.text_center_shadow(
+        VIRTUAL_W * 0.5,
+        72.0,
+        4.4,
+        "CATACOMB",
+        [1.0, 0.94 * pulse, 0.42 * pulse, 1.0],
+    );
+    b.cell(
+        160.0,
+        128.0,
+        VIRTUAL_W - 320.0,
+        2.0,
+        CELL_WHITE,
+        [0.55, 0.48, 0.3, 1.0],
+    );
+
+    // The adventurer and the creatures waiting below, all from the game atlas.
+    b.cell(
+        112.0,
+        200.0,
+        32.0,
+        32.0,
+        CELL_PLAYER + 8,
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    for (i, (kind, x)) in [(0u8, 152.0), (1, 240.0), (2, 328.0), (4, 416.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let bob = (game.time * 1.6 + i as f32 * 0.8).sin() * 2.5;
+        b.monster_cell(
+            x,
+            192.0 + bob,
+            monster_frame_index(kind, 4),
+            [1.0, 1.0, 1.0, 1.0],
+        );
+    }
+    b.cell(
+        160.0,
+        264.0,
+        VIRTUAL_W - 320.0,
+        2.0,
+        CELL_WHITE,
+        [0.55, 0.48, 0.3, 1.0],
+    );
+
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        296.0,
+        1.0,
+        "ORIGINAL LEVEL DATA, EGA ART AND PC SPEAKER SOUNDS",
+        [0.52, 0.56, 0.62, 1.0],
+    );
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        320.0,
+        1.0,
+        "SOFTSOURCE / PC ARCADE, 1989",
+        [0.42, 0.45, 0.5, 1.0],
+    );
+}
+
+fn draw_title(game: &Game, b: &mut Batch) {
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.02, 0.02, 0.04, 1.0],
+    );
+
+    // Keep a hint of the stone backdrop, but push it well behind the menu so
+    // the text is the first thing the player sees.
+    for ty in 0..(VIRTUAL_H / 16.0) as i32 {
+        for tx in 0..(VIRTUAL_W / 16.0) as i32 {
+            let v = ((tx + ty) % 7) as u32;
+            let d =
+                (((tx as f32 - 20.0).powi(2) + (ty as f32 - 11.0).powi(2)).sqrt() * 0.02).min(0.55);
+            let l = ((1.0 - d) * 0.72).clamp(0.18, 0.66);
+            b.cell(
+                tx as f32 * 16.0,
+                ty as f32 * 16.0,
+                16.0,
+                16.0,
+                CELL_WALL + v,
+                [l, l, l * 1.05, 1.0],
+            );
+        }
+    }
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 0.38],
+    );
+
+    // One compact, consistently aligned menu panel.
+    let px = 90.0;
+    let py = 122.0;
+    let pw = VIRTUAL_W - 180.0;
+    let ph = 212.0;
+    panel(b, px, py, pw, ph);
+    b.cell(
+        px + 3.0,
+        py + 3.0,
+        pw - 6.0,
+        ph - 6.0,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 0.46],
+    );
+
+    b.text_center_shadow(
+        VIRTUAL_W * 0.5,
+        py + 10.0,
+        3.2,
+        "CATACOMB",
+        [1.0, 0.95, 0.55, 1.0],
+    );
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        py + 40.0,
+        1.0,
+        "ASH VULKAN TRIBUTE",
+        [0.68, 0.72, 0.8, 1.0],
+    );
+    b.cell(
+        px + 24.0,
+        py + 56.0,
+        pw - 48.0,
+        1.0,
+        CELL_WHITE,
+        [0.42, 0.38, 0.30, 1.0],
+    );
+
+    let rows = game.title_rows();
+    for (i, &row) in rows.iter().enumerate() {
+        let y = py + 68.0 + i as f32 * 20.0;
+        let focused = i == game.title_focus;
+
+        if focused {
+            b.cell(
+                px + 12.0,
+                y - 4.0,
+                pw - 24.0,
+                17.0,
+                CELL_WHITE,
+                [0.14, 0.17, 0.24, 0.95],
+            );
+            b.text(px + 20.0, y, 1.0, ">", YELLOW_F);
+        }
+
+        let label = match row {
+            TitleRow::Mode => "MODE",
+            TitleRow::Level => "LEVEL",
+            TitleRow::Start => "START",
+        };
+        let label_color = if focused { WHITE_F } else { LGRAY_F };
+        b.text(px + 38.0, y, 1.0, label, label_color);
+
+        let value = match row {
+            TitleRow::Mode => {
+                let mode = if game.watabou { "WATABOU" } else { "ORIGINAL" };
+                format!("<  {mode}  >")
+            }
+            TitleRow::Level => {
+                let digits = if game.level_count() > 99 { 3 } else { 2 };
+                format!("<  {:0width$}  >", game.title_choice + 1, width = digits)
+            }
+            TitleRow::Start => "PRESS FIRE / ENTER".to_string(),
+        };
+        let value_color = if focused {
+            CYAN_F
+        } else {
+            [0.66, 0.70, 0.78, 1.0]
+        };
+        b.text(px + 185.0, y, 1.0, &value, value_color);
+    }
+
+    let hint_y = py + ph - 30.0;
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        hint_y,
+        1.0,
+        "UP / DOWN SELECT     LEFT / RIGHT CHANGE",
+        [0.72, 0.76, 0.82, 1.0],
+    );
+    let second_hint = if game.watabou {
+        "LEVEL PICKS ONE OF THE 500+ WATABOU DUNGEONS"
+    } else {
+        "FIRE / ENTER STARTS THE SELECTED LEVEL"
+    };
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        hint_y + 12.0,
+        1.0,
+        second_hint,
+        [0.58, 0.63, 0.7, 1.0],
+    );
+
+    // Short, scannable in-game reminder instead of a wall of text.
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        344.0,
+        1.0,
+        "PLAY   ARROWS MOVE / FACE     ALT STRAFE     CTRL FIRE",
+        [0.60, 0.64, 0.70, 1.0],
+    );
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        358.0,
+        1.0,
+        "ITEMS  P POTION   B BOLT   N NUKE   ESC MENU",
+        [0.60, 0.64, 0.70, 1.0],
+    );
+
+    if game.best > 0 {
+        let s = format!("TOP SCORE  {:06}", game.best);
+        b.text_center(VIRTUAL_W * 0.5, 372.0, 1.0, &s, YELLOW_F);
+    }
+    let footer = if game.watabou {
+        "WATABOU DUNGEONS - LARGE - ORIGINAL CATACOMB GAMEPLAY"
+    } else {
+        "ORIGINAL LEVELS - 1989 SOFTSOURCE / PC ARCADE"
+    };
+    b.text_center(VIRTUAL_W * 0.5, 386.0, 1.0, footer, [0.42, 0.45, 0.5, 1.0]);
+}

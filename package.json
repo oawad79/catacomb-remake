@@ -1,0 +1,14 @@
+{
+  "name": "catacomb-dos-assets",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Asset generation for the Catacomb DOS Vulkan tribute",
+  "scripts": {
+    "fetch-dungeons": "node tools/fetch_watabou_dungeons.mjs",
+    "fetch-dungeons:smoke": "node tools/fetch_watabou_dungeons.mjs --count 5 --out assets/watabou-smoke",
+    "build": "npm run fetch-dungeons && cargo build --release"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

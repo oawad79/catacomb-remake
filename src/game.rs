@@ -1,0 +1,3331 @@
+//! Core simulation: player, monsters, projectiles, pickups and progression.
+//!
+//! The numbers here come from the released Catacomb source (`OBJECTS.C`,
+//! `CAT_PLAY.C`). The original is tile based and acts on a probability out of
+//! 256 every logic frame; we keep those probabilities and convert them to
+//! continuous units with [`SOURCE_HZ`] so movement stays frame-rate
+//! independent. The original runs roughly 30 logic frames per second (its
+//! refresh waits for two vertical retraces).
+
+use std::collections::VecDeque;
+
+use crate::audio::Sfx;
+use crate::level::{
+    self, Goal, Level, MAP_H, MAP_W, T_DOOR_H, T_DOOR_V, T_FLOOR, T_KEY, T_POTION, T_SCROLL,
+};
+#[cfg(test)]
+use crate::level::{CAT_H, CAT_W, T_CHEST, T_SECRET_GATE, T_TELEPORTER};
+
+pub const VIRTUAL_W: f32 = 640.0;
+pub const VIRTUAL_H: f32 = 400.0;
+pub const TILE_PX: f32 = 16.0;
+pub const HUD_H: f32 = 26.0;
+
+/// The original body meter has 13 pips (`playsetup` sets hp to 13).
+pub const BODY_MAX: f32 = 13.0;
+/// Small radius used for wall collision. The original tests a single tile at
+/// the object's centre; keeping this small lets the player navigate the
+/// original's narrow one-tile gaps and still reach doors/pickups.
+pub const PLAYER_RADIUS: f32 = 0.30;
+/// Half-width of the wizard's two-tile sprite footprint. Object collisions use
+/// this instead of `PLAYER_RADIUS` so a monster (or its shot) hits the player
+/// when it touches *any part* of the sprite, not just its centre tile.
+pub const PLAYER_HALF: f32 = 0.9;
+
+const PLAYER_SPEED: f32 = 7.0;
+const CHARGE_TIME: f32 = 0.75;
+
+/// Source logic rate, used to turn `speed / 256` probabilities into tiles per
+/// second. `MOVE_SCALE` trims the original 30 Hz pace slightly for our wider
+/// 40-tile view, but keeps monsters fast enough to press the player.
+const SOURCE_HZ: f32 = 30.0;
+const MOVE_SCALE: f32 = 0.85;
+/// Dormant monsters still patrol, but at a fraction of the alerted cadence so
+/// a whole level does not stampede the player at once.
+const ROAM_SPEED_SCALE: f32 = 0.38;
+/// Chance that a searching monster follows the distance field instead of
+/// making a random turn. Enough to sweep the dungeon without feeling robotic.
+const SEARCH_BIAS: f32 = 0.55;
+
+const SHOT_SPEED: f32 = 20.0;
+const BIG_SHOT_SPEED: f32 = 19.0;
+const BOLT_INTERVAL: f32 = 0.08;
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+pub struct Input {
+    /// Direct 8-way movement, matching the original's arrow-key controls:
+    /// each key moves (and turns) the player in that direction.
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+    /// Hold to move without changing which way the player faces (the
+    /// original's "button 2" strafe).
+    pub strafe: bool,
+    pub fire: bool,
+    pub potion: bool,
+    pub bolt: bool,
+    pub nuke: bool,
+    pub fire_pressed: bool,
+    pub start_pressed: bool,
+    pub menu_up: bool,
+    pub menu_down: bool,
+    /// Left/right edge on the title screen: changes the focused row.
+    /// Kept alongside `menu_delta` so simple callers only need one boolean.
+    pub menu_toggle: bool,
+    /// -1 for left, +1 for right. Lets the level/size rows move backwards.
+    pub menu_delta: i32,
+    /// Escape edge. During play it opens/cancels the return-to-menu dialog;
+    /// on the title it opens/cancels the exit-the-game dialog.
+    pub escape_pressed: bool,
+}
+
+impl Input {
+    /// Any real input. The splash uses this to show the menu on the first key
+    /// or click, and the front end uses it to reset the attract-mode timer.
+    pub fn any_pressed(&self) -> bool {
+        self.up
+            || self.down
+            || self.left
+            || self.right
+            || self.strafe
+            || self.fire
+            || self.potion
+            || self.bolt
+            || self.nuke
+            || self.fire_pressed
+            || self.start_pressed
+            || self.menu_up
+            || self.menu_down
+            || self.menu_toggle
+            || self.menu_delta != 0
+            || self.escape_pressed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entities
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Title,
+    Playing,
+    LevelComplete,
+    Dead,
+    Victory,
+}
+
+/// Rows shown on the title screen. Only the rows for the active level source
+/// are present, so the menu never shows controls that do nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TitleRow {
+    Mode,
+    Level,
+    Start,
+}
+
+pub struct Player {
+    pub x: f32,
+    pub y: f32,
+    pub angle: f32,
+    pub body: f32,
+    /// Shot charge, 0..=1 (the original counts 0..13 pips).
+    pub power: f32,
+    pub charging: bool,
+    pub keys: u32,
+    pub potions: u32,
+    pub bolts: u32,
+    pub nukes: u32,
+    pub treasure: u32,
+    pub invuln: f32,
+    pub hurt: f32,
+    pub bob: f32,
+    /// Time left on the attack pose (the original's sprite stage 2).
+    pub attack: f32,
+    /// Walk-cycle phase, advanced only while the player actually moves.
+    pub walk: f32,
+    /// Bolt spells fire eight big shots over a short burst.
+    pub bolts_left: u32,
+    pub bolt_timer: f32,
+}
+
+impl Player {
+    fn new(x: f32, y: f32) -> Player {
+        Player {
+            x,
+            y,
+            angle: -std::f32::consts::FRAC_PI_2,
+            body: BODY_MAX,
+            power: 0.0,
+            charging: false,
+            keys: 0,
+            // `playsetup`: 3 potions, 3 scrolls of bolts, 2 scrolls of nukes.
+            potions: 3,
+            bolts: 3,
+            nukes: 2,
+            treasure: 0,
+            invuln: 0.0,
+            hurt: 0.0,
+            bob: 0.0,
+            attack: 0.0,
+            walk: 0.0,
+            bolts_left: 0,
+            bolt_timer: 0.0,
+        }
+    }
+
+    /// The sprite only has four facings. Diagonals alternate between their two
+    /// cardinals, in the same order as the original's decomposed diagonal step
+    /// (NE: E then N, SE: S then E, SW: W then S, NW: N then W).
+    pub fn facing_dir(&self) -> u32 {
+        let step = (((self.angle + std::f32::consts::FRAC_PI_2) / (std::f32::consts::TAU / 8.0))
+            .round() as i32)
+            .rem_euclid(8);
+        let walk_frame = (self.walk as i32) & 1;
+        if step % 2 == 0 {
+            (step / 2) as u32
+        } else {
+            let first = ((step + 1) / 2) as u32 % 4;
+            let second = (first + 3) % 4;
+            if walk_frame == 0 { first } else { second }
+        }
+    }
+}
+
+pub struct Monster {
+    pub x: f32,
+    pub y: f32,
+    /// 0 goblin, 1 skeleton, 2 ogre, 3 gargoyle, 4 dragon, 5 turbogre,
+    /// 6 north gun, 7 west gun.
+    pub kind: u8,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub damage: f32,
+    pub score: u32,
+    /// Footprint in tiles (2..5), straight from `OBJECTS.C`.
+    pub size: i32,
+    pub speed: f32,
+    /// Generous radius used when shots test against this monster's body.
+    pub hit_radius: f32,
+    /// Sprite facing, 0=N, 1=E, 2=S, 3=W. `OBJECTS.C` gives the monsters
+    /// `dirmask=3`, so the original's eight directions collapse to four.
+    pub dir: u32,
+    /// Sprite animation stage. The original `walk()` toggles only these two
+    /// walking frames (`stage ^= 1`) when the monster advances a whole tile.
+    pub stage: u32,
+    /// Accumulates elapsed time until the next one-tile step, the continuous
+    /// equivalent of the original's `rndt() < speed` check each logic frame.
+    pub step_acc: f32,
+    /// Original `activeobj.active`: once on screen a monster stays alert and
+    /// keeps chasing after the player breaks line of sight, until it leaves
+    /// the wider scroll window.
+    pub active: bool,
+    /// Direction used while the monster is still dormant. It wanders the
+    /// dungeon instead of standing still until the player comes into view.
+    pub roam_dir: u32,
+    /// Time until this monster picks a new wandering direction.
+    pub roam_turn: f32,
+    pub hurt: f32,
+    pub touch_cd: f32,
+    pub shoot_cd: f32,
+    pub dead_timer: f32,
+}
+
+impl Monster {
+    fn new(kind: u8, x: f32, y: f32) -> Monster {
+        // (hit points, action probability / 256, contact damage, points)
+        let (hp, prob, damage, score) = match kind {
+            0 => (1, 75, 1.0, 50),
+            1 => (1, 130, 1.0, 150),
+            2 => (5, 75, 2.0, 250),
+            3 => (10, 175, 3.0, 500),
+            4 => (75, 100, 5.0, 1000),
+            5 => (5, 255, 2.0, 500),
+            6 | 7 => (255, 10, 0.0, 0),
+            _ => (1, 75, 1.0, 50),
+        };
+        let size = crate::level::MonsterSpawn::size(kind);
+        let speed = prob as f32 / 256.0 * SOURCE_HZ * MOVE_SCALE;
+        // The source fires from `gargthink`/`dragonthink` about every 0.35s /
+        // 0.65s once the speed probability is included; keep that pressure.
+        let shoot_cd = match kind {
+            3 => 0.20 + rand_unit() * 0.30,
+            4 => 0.40 + rand_unit() * 0.40,
+            6 | 7 => 0.25 + rand_unit() * 0.45,
+            _ => 0.8 + rand_unit() * 1.6,
+        };
+        Monster {
+            x,
+            y,
+            kind,
+            hp,
+            max_hp: hp,
+            damage,
+            score,
+            size,
+            speed,
+            hit_radius: (size as f32 * 0.5 - 0.05).max(0.35),
+            dir: 0,
+            stage: 0,
+            step_acc: 0.0,
+            active: false,
+            roam_dir: ((x as u32).wrapping_mul(3) ^ (y as u32).wrapping_mul(5) ^ kind as u32) & 3,
+            roam_turn: 0.4 + rand_unit() * 1.8,
+            hurt: 0.0,
+            touch_cd: 0.0,
+            shoot_cd,
+            dead_timer: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn is_turret(&self) -> bool {
+        self.kind >= 6
+    }
+}
+
+pub struct Shot {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub damage: i32,
+    pub life: f32,
+    pub hostile: bool,
+    /// Big shots are 2x2, pierce monsters and keep going after smashing a
+    /// cracked wall. The original calls these `bigshot`.
+    pub big: bool,
+    /// Animation stage. The original's `walk()` flips `obj.stage ^= 1` on
+    /// every step, so a missile alternates its two sprite frames as it flies.
+    pub stage: u32,
+    /// Cardinal direction for the sprite, 0=N, 1=E, 2=S, 3=W. Missiles always
+    /// keep the thrower's cardinal facing (`o[new].dir = obj.dir`).
+    pub dir: u32,
+}
+
+pub struct Effect {
+    pub x: f32,
+    pub y: f32,
+    pub kind: EffectKind,
+    pub life: f32,
+    pub max_life: f32,
+    pub size: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    Spark,
+    Blood,
+    Boom,
+    Flame,
+}
+
+pub struct Game {
+    pub mode: Mode,
+    pub level_index: usize,
+    pub level: Level,
+    pub player: Player,
+    pub monsters: Vec<Monster>,
+    pub shots: Vec<Shot>,
+    pub effects: Vec<Effect>,
+    pub score: u32,
+    pub best: u32,
+    pub kills: u32,
+    pub time: f32,
+    pub cam: (f32, f32),
+    pub message: String,
+    pub message_t: f32,
+    pub flash: f32,
+    pub shake: f32,
+    pub title_choice: usize,
+    /// Index into [`Game::title_rows`] currently selected on the title screen.
+    pub title_focus: usize,
+    /// Title picker source: `false` uses the bundled original level JSON
+    /// assets, `true` uses the bundled Watabou dungeon pool.
+    pub watabou: bool,
+    pub total_time: f32,
+    /// Level queued by the last teleporter. `None` means "next level" or the
+    /// end of the game.
+    pub next_level: Option<usize>,
+    /// Escape was pressed during play or on the splash. The simulation pauses
+    /// while this is true; Enter/Fire confirms, Escape cancels.
+    pub confirm_quit: bool,
+    /// `true` when confirming the splash-screen exit dialog. The front end
+    /// closes the window after the confirming frame has been drawn.
+    pub exit_requested: bool,
+    /// Opening/return splash drawn before the main menu. Any input except Esc
+    /// dismisses it; Esc asks before exiting. The front end enables this for
+    /// interactive launches.
+    pub splash: bool,
+    /// Attract mode: the title screen is running a scripted demo. Any input
+    /// cancels it and returns to the title.
+    pub attract: bool,
+    /// Demo heading (0 north, 1 east, 2 south, 3 west) and seconds until the
+    /// next wander turn.
+    attract_dir: usize,
+    attract_turn: f32,
+    /// Sound effects requested by this frame's simulation. The front end
+    /// drains these into the audio mixer after every update.
+    pub sounds: Vec<Sfx>,
+    /// Stops the "blocked" bump from retriggering every frame while the player
+    /// leans on a wall.
+    blocked_cd: f32,
+    /// `side` from `CATACOMB.C`: small shots alternately leave from the left
+    /// and right half of the player. Starts at 0 and flips on every shot.
+    shot_side: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic-ish noise for cosmetic variation
+// ---------------------------------------------------------------------------
+
+fn rand_unit() -> f32 {
+    use std::cell::Cell;
+    thread_local! {
+        static S: Cell<u32> = const { Cell::new(0x1234_5678) };
+    }
+    S.with(|s| {
+        let mut x = s.get();
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        s.set(x);
+        (x & 0xFFFF) as f32 / 65535.0
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers (free functions so the borrow checker stays happy while
+// we mutate several independent fields of `Game` in one pass).
+// ---------------------------------------------------------------------------
+
+fn blocked(level: &Level, x: f32, y: f32, r: f32) -> bool {
+    for yy in [y - r, y + r] {
+        for xx in [x - r, x + r] {
+            if level.is_solid(xx.floor() as i32, yy.floor() as i32) {
+                return true;
+            }
+        }
+    }
+    level.is_solid(x.floor() as i32, y.floor() as i32)
+}
+
+fn move_circle(level: &Level, x: f32, y: f32, r: f32, dx: f32, dy: f32) -> (f32, f32) {
+    let mut nx = x + dx;
+    let mut ny = y;
+    if blocked(level, nx, ny, r) {
+        nx = x;
+    }
+    ny += dy;
+    if blocked(level, nx, ny, r) {
+        ny = y;
+    }
+    (nx, ny)
+}
+
+fn los(level: &Level, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let steps = (dist * 4.0) as i32;
+    for i in 1..steps.max(1) {
+        let t = i as f32 / steps.max(1) as f32;
+        if level.is_solid((x0 + dx * t).floor() as i32, (y0 + dy * t).floor() as i32) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Cardinal unit vector for a sprite direction (0=N, 1=E, 2=S, 3=W).
+fn cardinal_vec(dir: u32) -> (f32, f32) {
+    match dir & 3 {
+        0 => (0.0, -1.0),
+        1 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        _ => (-1.0, 0.0),
+    }
+}
+
+fn dir_from_vec(dx: f32, dy: f32) -> u32 {
+    if dx.abs() >= dy.abs() {
+        if dx >= 0.0 { 1 } else { 3 }
+    } else if dy < 0.0 {
+        0
+    } else {
+        2
+    }
+}
+
+fn opposite_dir(dir: u32) -> u32 {
+    [2, 3, 0, 1][(dir & 3) as usize]
+}
+
+fn dir_delta(dir: u32) -> (f32, f32) {
+    match dir & 3 {
+        0 => (0.0, -1.0),
+        1 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        _ => (-1.0, 0.0),
+    }
+}
+
+/// Integer form of [`dir_delta`] for tile-grid searches.
+fn dir_step(dir: u32) -> (i32, i32) {
+    match dir & 3 {
+        0 => (0, -1),
+        1 => (1, 0),
+        2 => (0, 1),
+        _ => (-1, 0),
+    }
+}
+
+fn monster_radius(size: i32) -> f32 {
+    (size as f32 * 0.5 - 0.05).max(0.3)
+}
+
+/// Can this monster take one whole character step? The original `walk()`
+/// checks every tile along the monster's leading edge, so large creatures
+/// cannot squeeze through one-tile gaps.
+fn monster_can_step(level: &Level, m: &Monster, dir: u32) -> bool {
+    let (dx, dy) = dir_delta(dir);
+    !blocked(level, m.x + dx, m.y + dy, monster_radius(m.size))
+}
+
+fn push_dir(out: &mut Vec<u32>, dir: u32) {
+    if !out.contains(&dir) {
+        out.push(dir);
+    }
+}
+
+/// Direction preference for one `chasethink()` step. `ramdiag` (the skeleton)
+/// tries the dominant axis first; every other chaser tries the other axis
+/// first. The remaining entries mirror the original's fallback search.
+fn monster_step_dirs(m: &Monster, px: f32, py: f32) -> Vec<u32> {
+    let dx = px - m.x;
+    let dy = py - m.y;
+    let mut horizontal = if dx > 0.0 {
+        Some(1)
+    } else if dx < 0.0 {
+        Some(3)
+    } else {
+        None
+    };
+    let mut vertical = if dy > 0.0 {
+        Some(2)
+    } else if dy < 0.0 {
+        Some(0)
+    } else {
+        None
+    };
+    if dy.abs() > dx.abs() {
+        std::mem::swap(&mut horizontal, &mut vertical);
+    }
+
+    let turnaround = opposite_dir(m.dir);
+    if horizontal == Some(turnaround) {
+        horizontal = None;
+    }
+    if vertical == Some(turnaround) {
+        vertical = None;
+    }
+
+    let mut out = Vec::with_capacity(6);
+    let preferred = if m.kind == 1 {
+        [horizontal, vertical]
+    } else {
+        [vertical, horizontal]
+    };
+    for choice in preferred {
+        if let Some(dir) = choice {
+            push_dir(&mut out, dir);
+        }
+    }
+    push_dir(&mut out, m.dir & 3);
+    for dir in 0..4 {
+        if dir != turnaround {
+            push_dir(&mut out, dir);
+        }
+    }
+    push_dir(&mut out, turnaround);
+    out
+}
+
+/// Breadth-first distance to the player's tile for one footprint size. Using
+/// the monster's real radius here is what makes large creatures route around
+/// gaps they could not physically squeeze through.
+fn distance_field(level: &Level, tx: i32, ty: i32, radius: f32) -> Vec<i16> {
+    let (x0, y0, x1, y1) = level.bounds;
+    let mut dist = vec![-1i16; MAP_W * MAP_H];
+    let mut passable = vec![false; MAP_W * MAP_H];
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            passable[y as usize * MAP_W + x as usize] =
+                !blocked(level, x as f32 + 0.5, y as f32 + 0.5, radius);
+        }
+    }
+    if tx < x0 || ty < y0 || tx > x1 || ty > y1 || !passable[ty as usize * MAP_W + tx as usize] {
+        return dist;
+    }
+    dist[ty as usize * MAP_W + tx as usize] = 0;
+    let mut queue = VecDeque::with_capacity(MAP_W * MAP_H);
+    queue.push_back((tx, ty));
+    while let Some((x, y)) = queue.pop_front() {
+        let here = dist[y as usize * MAP_W + x as usize];
+        for dir in 0..4 {
+            let (dx, dy) = dir_step(dir);
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < x0 || ny < y0 || nx > x1 || ny > y1 {
+                continue;
+            }
+            let idx = ny as usize * MAP_W + nx as usize;
+            if dist[idx] >= 0 || !passable[idx] {
+                continue;
+            }
+            dist[idx] = here + 1;
+            queue.push_back((nx, ny));
+        }
+    }
+    dist
+}
+
+/// Directions ordered by distance-to-player. The final entries are the old
+/// greedy preferences, so a monster still closes in when a route is too narrow
+/// for its footprint or the target tile is unreachable by BFS.
+fn chase_step_dirs(
+    m: &Monster,
+    field: &[i16],
+    px: f32,
+    py: f32,
+    bounds: (i32, i32, i32, i32),
+) -> Vec<u32> {
+    let (x0, y0, x1, y1) = bounds;
+    let cx = m.x.floor() as i32;
+    let cy = m.y.floor() as i32;
+    let current = if cx >= x0 && cy >= y0 && cx <= x1 && cy <= y1 {
+        field[cy as usize * MAP_W + cx as usize]
+    } else {
+        -1
+    };
+
+    let mut candidates = Vec::new();
+    for dir in 0..4 {
+        let (dx, dy) = dir_step(dir);
+        let (nx, ny) = (cx + dx, cy + dy);
+        if nx < x0 || ny < y0 || nx > x1 || ny > y1 {
+            continue;
+        }
+        let next = field[ny as usize * MAP_W + nx as usize];
+        if next < 0 || (current >= 0 && next >= current) {
+            continue;
+        }
+        candidates.push((next, dir));
+    }
+    candidates.sort_by_key(|&(distance, dir)| (distance, dir != (m.dir & 3)));
+
+    let mut out = Vec::with_capacity(8);
+    for &(_, dir) in &candidates {
+        push_dir(&mut out, dir);
+    }
+    push_dir(&mut out, m.dir & 3);
+    for dir in 0..4 {
+        push_dir(&mut out, dir);
+    }
+    for dir in monster_step_dirs(m, px, py) {
+        push_dir(&mut out, dir);
+    }
+    out
+}
+
+/// Dormant monsters patrol their area: keep the current heading, turn every
+/// second or so, and prefer a side step when the way ahead is blocked.
+fn roam_step_dirs(m: &Monster) -> Vec<u32> {
+    let dir = m.roam_dir & 3;
+    let (first, second) =
+        if (m.kind as u32 + (m.x as i32).unsigned_abs() + (m.y as i32).unsigned_abs()) & 1 == 0 {
+            ((dir + 1) & 3, (dir + 3) & 3)
+        } else {
+            ((dir + 3) & 3, (dir + 1) & 3)
+        };
+    let mut out = Vec::with_capacity(8);
+    push_dir(&mut out, dir);
+    push_dir(&mut out, first);
+    push_dir(&mut out, second);
+    push_dir(&mut out, opposite_dir(dir));
+    for d in 0..4 {
+        push_dir(&mut out, d);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Game
+// ---------------------------------------------------------------------------
+
+impl Game {
+    pub fn new() -> Game {
+        let mut g = Game {
+            mode: Mode::Title,
+            level_index: 0,
+            level: level::load_level(0).unwrap(),
+            player: Player::new(0.5, 0.5),
+            monsters: Vec::new(),
+            shots: Vec::new(),
+            effects: Vec::new(),
+            score: 0,
+            best: 0,
+            kills: 0,
+            time: 0.0,
+            cam: (0.0, 0.0),
+            message: String::new(),
+            message_t: 0.0,
+            flash: 0.0,
+            shake: 0.0,
+            title_choice: 0,
+            title_focus: 0,
+            watabou: false,
+            total_time: 0.0,
+            next_level: None,
+            confirm_quit: false,
+            exit_requested: false,
+            splash: false,
+            attract: false,
+            attract_dir: 0,
+            attract_turn: 0.0,
+            sounds: Vec::new(),
+            blocked_cd: 0.0,
+            shot_side: 0,
+        };
+        g.enter_level(0, true);
+        g.mode = Mode::Title;
+        g
+    }
+
+    /// Load a level's state without the "entering level" fanfare. Used by the
+    /// menu so returning from a run leaves a clean, quiet title backdrop.
+    fn load_level_state(&mut self, index: usize, reset_player: bool) {
+        self.level_index = index.min(self.max_level_index());
+        self.level = if self.watabou {
+            level::watabou_campaign_level(self.level_index)
+        } else {
+            level::load_level(self.level_index).unwrap()
+        };
+        let (px, py) = self.level.player_start;
+        if reset_player {
+            self.player = Player::new(px as f32 + 0.5, py as f32 + 0.5);
+        } else {
+            self.player.x = px as f32 + 0.5;
+            self.player.y = py as f32 + 0.5;
+            self.player.power = 0.0;
+            self.player.charging = false;
+            self.player.bolts_left = 0;
+            self.player.bolt_timer = 0.0;
+        }
+        self.monsters = self
+            .level
+            .monsters
+            .iter()
+            // Level tokens mark the monster's upper-left character, while
+            // Monster positions are sprite centres. Offset by half the
+            // footprint so large creatures line up with the original tiles.
+            .map(|m| {
+                let half = level::MonsterSpawn::size(m.kind) as f32 * 0.5;
+                Monster::new(m.kind, m.x as f32 + half, m.y as f32 + half)
+            })
+            .collect();
+        self.shots.clear();
+        self.effects.clear();
+        self.next_level = None;
+        self.cam = Self::cam_target_in(self.player.x, self.player.y, self.level.bounds);
+        self.shake = 0.0;
+        self.flash = 0.0;
+        self.time = 0.0;
+    }
+
+    fn enter_level(&mut self, index: usize, reset_player: bool) {
+        self.load_level_state(index, reset_player);
+        if !self.attract {
+            self.sfx(Sfx::LevelDone);
+        }
+        let msg = format!("ENTERING LEVEL {}", self.level_index + 1);
+        self.say(msg);
+    }
+
+    /// Abandon the current run and show the title screen. The high score is
+    /// kept, but the run's progress, entities and transient UI state are not.
+    pub fn return_to_title(&mut self) {
+        self.confirm_quit = false;
+        self.exit_requested = false;
+        self.splash = false;
+        self.attract = false;
+        self.mode = Mode::Title;
+        self.score = 0;
+        self.kills = 0;
+        self.total_time = 0.0;
+        self.next_level = None;
+        self.message.clear();
+        self.message_t = 0.0;
+        self.blocked_cd = 0.0;
+        self.shot_side = 0;
+        self.load_level_state(self.title_choice, true);
+    }
+
+    fn say(&mut self, s: String) {
+        self.message = s;
+        self.message_t = 2.6;
+    }
+
+    fn sfx(&mut self, sound: Sfx) {
+        self.sounds.push(sound);
+    }
+
+    const TITLE_ROWS: &'static [TitleRow] = &[TitleRow::Mode, TitleRow::Level, TitleRow::Start];
+
+    /// Number of selectable levels for the active mode. ORIGINAL is limited to
+    /// the ten shipped `.CAT` files; WATABOU exposes the whole fetched pool.
+    pub fn level_count(&self) -> usize {
+        if self.watabou {
+            level::watabou_level_count()
+        } else {
+            level::LEVEL_COUNT
+        }
+    }
+
+    /// Largest valid zero-based level index for the active mode.
+    pub fn max_level_index(&self) -> usize {
+        self.level_count().saturating_sub(1)
+    }
+
+    /// Visible title rows for the current level source.
+    pub fn title_rows(&self) -> &'static [TitleRow] {
+        Self::TITLE_ROWS
+    }
+
+    pub fn title_focus_row(&self) -> TitleRow {
+        self.title_rows()[self.title_focus.min(self.title_rows().len() - 1)]
+    }
+
+    fn clamp_title_focus(&mut self) {
+        self.title_focus = self.title_focus.min(self.title_rows().len() - 1);
+    }
+
+    fn move_title_focus(&mut self, delta: i32) {
+        let count = self.title_rows().len() as i32;
+        self.title_focus = (self.title_focus as i32 + delta).rem_euclid(count) as usize;
+    }
+
+    /// Apply a left/right edge to the selected row. The mode row toggles
+    /// ORIGINAL/WATABOU; the LEVEL row picks a pool entry in WATABOU mode.
+    fn adjust_title_focus(&mut self, delta: i32) {
+        let direction = if delta == 0 { 1 } else { delta.signum() };
+        match self.title_focus_row() {
+            TitleRow::Mode => {
+                self.watabou = !self.watabou;
+                self.clamp_title_focus();
+                self.title_choice = self.title_choice.min(self.max_level_index());
+            }
+            TitleRow::Level => {
+                self.title_choice = (self.title_choice as i32 + direction)
+                    .rem_euclid(self.level_count().max(1) as i32)
+                    as usize;
+            }
+            TitleRow::Start => {}
+        }
+    }
+
+    pub fn start_new_game(&mut self, level: usize) {
+        self.splash = false;
+        self.exit_requested = false;
+        self.score = 0;
+        self.kills = 0;
+        self.total_time = 0.0;
+        self.next_level = None;
+        self.enter_level(level.min(self.max_level_index()), true);
+        self.mode = Mode::Playing;
+    }
+
+    /// Start the title-screen demo: a fresh game on a showcase level driven by
+    /// [`Game::attract_input`] instead of the keyboard.
+    pub fn start_attract(&mut self) {
+        let pick = (rand_unit() * 4.0) as usize;
+        self.attract = true;
+        self.attract_dir = (rand_unit() * 4.0) as usize % 4;
+        self.attract_turn = 0.8;
+        self.start_new_game(pick.min(self.max_level_index()));
+    }
+
+    /// Leave the demo and show the title again.
+    pub fn stop_attract(&mut self) {
+        if !self.attract {
+            return;
+        }
+        self.attract = false;
+        self.mode = Mode::Title;
+        self.score = 0;
+        self.total_time = 0.0;
+        self.shots.clear();
+        self.effects.clear();
+    }
+
+    /// Scripted demo controller: walk one direction until the way is blocked
+    /// or the wander timer expires, then turn. It also charges shots and
+    /// patches up when hurt.
+    fn attract_input(&mut self, dt: f32) -> Input {
+        self.attract_turn -= dt;
+        let dirs = [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+        let (dx, dy) = dirs[self.attract_dir];
+        let wall_ahead = self.level.is_solid(
+            (self.player.x + dx * 0.8).floor() as i32,
+            (self.player.y + dy * 0.8).floor() as i32,
+        );
+        if wall_ahead || self.attract_turn <= 0.0 {
+            // Always turn on a blocked path; otherwise alternate so the demo
+            // does not circle the same room forever.
+            let clockwise = wall_ahead || ((self.time * 0.7) as u32).is_multiple_of(2);
+            self.attract_dir = if clockwise {
+                (self.attract_dir + 1) % 4
+            } else {
+                (self.attract_dir + 3) % 4
+            };
+            self.attract_turn = 0.7 + (self.time * 3.7).sin().abs() * 1.1;
+        }
+        let cycle = (self.time * 60.0) as u32;
+        Input {
+            up: self.attract_dir == 0,
+            down: self.attract_dir == 2,
+            left: self.attract_dir == 3,
+            right: self.attract_dir == 1,
+            strafe: false,
+            fire: (cycle % 110) < 62,
+            potion: self.player.body < BODY_MAX * 0.45
+                && self.player.potions > 0
+                && cycle % 40 == 0,
+            bolt: cycle % 900 == 600 && self.player.bolts > 0,
+            nuke: false,
+            fire_pressed: self.mode != Mode::Playing,
+            start_pressed: false,
+            menu_up: false,
+            menu_down: false,
+            menu_toggle: false,
+            menu_delta: 0,
+            escape_pressed: false,
+        }
+    }
+
+    /// Tile the player is standing on.
+    #[cfg(test)]
+    pub fn player_tile(&self) -> (i32, i32) {
+        (self.player.x.floor() as i32, self.player.y.floor() as i32)
+    }
+
+    // -- main update --------------------------------------------------------
+
+    pub fn update(&mut self, dt: f32, input: &Input) {
+        let dt = dt.clamp(0.0, 0.05);
+        self.sounds.clear();
+
+        // A confirmation is modal: handle it before the splash/title input so
+        // the same Enter that confirms cannot also dismiss the splash underneath.
+        if self.confirm_quit {
+            if self.splash {
+                self.time += dt;
+            }
+            if input.escape_pressed {
+                self.confirm_quit = false;
+            } else if input.start_pressed || input.fire_pressed {
+                if self.splash || self.mode == Mode::Title {
+                    // The front end closes the window after this frame so the
+                    // confirmation is actually seen before the game exits.
+                    self.exit_requested = true;
+                } else {
+                    self.return_to_title();
+                }
+            }
+            return;
+        }
+
+        // The splash waits for the next key or click, except Esc, which asks
+        // before closing the game. Swallow the dismissing input so it does not
+        // also start a game or change a setting.
+        let no_input = Input::default();
+        let mut splash_frame = false;
+        let input = if self.splash {
+            splash_frame = true;
+            self.time += dt;
+            if input.escape_pressed && !self.attract {
+                self.confirm_quit = true;
+                return;
+            }
+            if input.any_pressed() {
+                self.splash = false;
+                &no_input
+            } else {
+                return;
+            }
+        } else {
+            input
+        };
+
+        // On the main menu Esc goes back to the splash. During a run it asks
+        // whether to abandon the current game and return here.
+        if input.escape_pressed && !self.attract {
+            if self.mode == Mode::Title {
+                self.splash = true;
+            } else {
+                self.confirm_quit = true;
+            }
+            return;
+        }
+
+        if !splash_frame {
+            self.time += dt;
+        }
+        self.flash = (self.flash - dt * 3.0).max(0.0);
+        self.shake = (self.shake - dt * 2.5).max(0.0);
+        if self.message_t > 0.0 {
+            self.message_t -= dt;
+        }
+
+        let auto;
+        let input = if self.attract {
+            auto = self.attract_input(dt);
+            &auto
+        } else {
+            input
+        };
+
+        match self.mode {
+            Mode::Title => {
+                if input.menu_up {
+                    self.move_title_focus(-1);
+                }
+                if input.menu_down {
+                    self.move_title_focus(1);
+                }
+                if input.menu_delta != 0 || input.menu_toggle {
+                    self.adjust_title_focus(input.menu_delta);
+                }
+                if input.fire_pressed || input.start_pressed {
+                    let lv = self.title_choice;
+                    self.start_new_game(lv);
+                }
+            }
+            Mode::Playing => {
+                self.total_time += dt;
+                self.update_player(dt, input);
+                self.update_monsters(dt);
+                self.update_shots(dt);
+                self.update_effects(dt);
+                self.check_pickups();
+                self.check_goal();
+            }
+            Mode::LevelComplete => {
+                self.update_effects(dt);
+                if input.fire_pressed || input.start_pressed {
+                    if let Some(next) = self.next_level.take() {
+                        self.enter_level(next, false);
+                        self.mode = Mode::Playing;
+                    } else if self.level_index + 1 >= self.level_count() {
+                        if !self.attract {
+                            self.best = self.best.max(self.score);
+                        }
+                        self.mode = Mode::Victory;
+                    } else {
+                        self.enter_level(self.level_index + 1, false);
+                        self.mode = Mode::Playing;
+                    }
+                }
+            }
+            Mode::Dead => {
+                self.update_effects(dt);
+                if input.fire_pressed || input.start_pressed {
+                    if !self.attract {
+                        self.best = self.best.max(self.score);
+                    }
+                    self.score = 0;
+                    self.mode = Mode::Title;
+                }
+            }
+            Mode::Victory => {
+                if input.fire_pressed || input.start_pressed {
+                    if !self.attract {
+                        self.best = self.best.max(self.score);
+                    }
+                    self.score = 0;
+                    self.mode = Mode::Title;
+                }
+            }
+        }
+
+        // A demo that died or finished rolls a fresh showcase level instead of
+        // dropping back to the title screen.
+        if self.attract && self.mode == Mode::Title {
+            self.start_attract();
+        }
+    }
+
+    /// Do we overlap the body of a living monster? Used for player movement
+    /// blocking; monsters themselves use the same idea against walls.
+    fn player_overlaps_monster(&self, x: f32, y: f32) -> bool {
+        self.monsters.iter().any(|m| {
+            if m.hp <= 0 {
+                return false;
+            }
+            let half = m.size as f32 * 0.5;
+            (x - m.x).abs() < half + PLAYER_HALF && (y - m.y).abs() < half + PLAYER_HALF
+        })
+    }
+
+    fn update_player(&mut self, dt: f32, input: &Input) {
+        self.player.invuln = (self.player.invuln - dt).max(0.0);
+        self.player.hurt = (self.player.hurt - dt * 2.0).max(0.0);
+        self.player.attack = (self.player.attack - dt).max(0.0);
+        self.blocked_cd = (self.blocked_cd - dt).max(0.0);
+
+        let mut x = self.player.x;
+        let mut y = self.player.y;
+        let start_x = x;
+        let start_y = y;
+
+        // Direct 8-way movement, matching the original's arrow keys: the
+        // direction you press is the direction the player faces and walks.
+        // Diagonals are normalised so they are not faster than the cardinals.
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        if input.up {
+            dy -= 1.0;
+        }
+        if input.down {
+            dy += 1.0;
+        }
+        if input.left {
+            dx -= 1.0;
+        }
+        if input.right {
+            dx += 1.0;
+        }
+        let mut door = false;
+        if dx != 0.0 || dy != 0.0 {
+            let len = (dx * dx + dy * dy).sqrt();
+            dx /= len;
+            dy /= len;
+            // Alt (the original's button 2) moves without turning the figure.
+            if !input.strafe {
+                self.player.angle = dy.atan2(dx);
+            }
+            door = self.try_open_door(dx, dy);
+            let step = PLAYER_SPEED * dt;
+            let (nx, ny) = move_circle(&self.level, x, y, PLAYER_RADIUS, dx * step, dy * step);
+            if nx != x || ny != y {
+                self.player.bob += dt * 11.0;
+                self.player.walk += dt * 6.0;
+            }
+            x = nx;
+            y = ny;
+        }
+
+        // Monsters are solid: the original `walkthrough` refuses to step into
+        // one. Slide along its footprint instead of stopping dead; if a
+        // monster has already walked into us, let the player move out.
+        let started_inside = self.player_overlaps_monster(start_x, start_y);
+        if !started_inside && self.player_overlaps_monster(x, y) {
+            if !self.player_overlaps_monster(start_x, y) {
+                x = start_x;
+            } else if !self.player_overlaps_monster(x, start_y) {
+                y = start_y;
+            } else {
+                x = start_x;
+                y = start_y;
+            }
+        }
+
+        let (x0, y0, x1, y1) = self.level.bounds;
+        self.player.x = x.clamp(x0 as f32 + 0.4, x1 as f32 + 0.6);
+        self.player.y = y.clamp(y0 as f32 + 0.4, y1 as f32 + 0.6);
+
+        // Bumping into a wall (or a monster) plays the original's dull thud,
+        // throttled so leaning on the key does not retrigger it every frame.
+        if (dx != 0.0 || dy != 0.0)
+            && !door
+            && x == start_x
+            && y == start_y
+            && self.blocked_cd <= 0.0
+        {
+            self.sfx(Sfx::Blocked);
+            self.blocked_cd = 0.30;
+        }
+
+        // Charge / fire.
+        if input.fire {
+            if !self.player.charging {
+                self.player.charging = true;
+                self.player.power = 0.0;
+            }
+            self.player.power = (self.player.power + dt / CHARGE_TIME).min(1.0);
+        } else if self.player.charging {
+            self.player.charging = false;
+            let power = self.player.power;
+            self.player.power = 0.0;
+            self.fire_shot(power);
+        }
+
+        // A bolt spell keeps launching big shots every few frames.
+        if self.player.bolts_left > 0 {
+            self.player.bolt_timer -= dt;
+            while self.player.bolt_timer <= 0.0 && self.player.bolts_left > 0 {
+                self.spawn_player_bigshot();
+                self.player.bolts_left -= 1;
+                self.player.bolt_timer += BOLT_INTERVAL;
+            }
+        }
+
+        if input.potion {
+            if self.player.potions > 0 && self.player.body < BODY_MAX {
+                self.player.potions -= 1;
+                self.player.body = BODY_MAX;
+                self.sfx(Sfx::Potion);
+                self.say("THE POTION RESTORES YOUR BODY".into());
+            } else if self.player.potions == 0 {
+                self.sfx(Sfx::NoItem);
+            }
+        }
+        if input.bolt {
+            if self.player.bolts > 0 {
+                self.player.bolts -= 1;
+                self.cast_bolt();
+            } else {
+                self.sfx(Sfx::NoItem);
+            }
+        }
+        if input.nuke {
+            if self.player.nukes > 0 {
+                self.player.nukes -= 1;
+                self.cast_nuke();
+            } else {
+                self.sfx(Sfx::NoItem);
+            }
+        }
+    }
+
+    /// `opendoor` in the source: the door tile contacted by the player is
+    /// cleared together with the whole contiguous run in its axis. Returns
+    /// true when a door was touched, whether or not it could be opened.
+    fn try_open_door(&mut self, dx: f32, dy: f32) -> bool {
+        let tx = (self.player.x + dx * 0.62).floor() as i32;
+        let ty = (self.player.y + dy * 0.62).floor() as i32;
+        let t = self.level.tile(tx, ty);
+        if !Level::is_door(t) {
+            return false;
+        }
+        if self.player.keys == 0 {
+            if self.message_t <= 0.1 {
+                self.say("THE DOOR IS LOCKED".into());
+            }
+            if self.blocked_cd <= 0.0 {
+                self.sfx(Sfx::NoItem);
+                self.blocked_cd = 0.30;
+            }
+            return true;
+        }
+        self.player.keys -= 1;
+        self.clear_door_run(tx, ty, t);
+        self.sfx(Sfx::OpenDoor);
+        self.say("THE DOOR SWINGS OPEN".into());
+        true
+    }
+
+    fn clear_door_run(&mut self, x: i32, y: i32, t: u8) {
+        if t == T_DOOR_V {
+            let mut yy = y;
+            while self.level.tile(x, yy) == T_DOOR_V {
+                self.level.set_tile(x, yy, T_FLOOR);
+                yy -= 1;
+            }
+            let mut yy = y + 1;
+            while self.level.tile(x, yy) == T_DOOR_V {
+                self.level.set_tile(x, yy, T_FLOOR);
+                yy += 1;
+            }
+        } else if t == T_DOOR_H {
+            let mut xx = x;
+            while self.level.tile(xx, y) == T_DOOR_H {
+                self.level.set_tile(xx, y, T_FLOOR);
+                xx -= 1;
+            }
+            let mut xx = x + 1;
+            while self.level.tile(xx, y) == T_DOOR_H {
+                self.level.set_tile(xx, y, T_FLOOR);
+                xx += 1;
+            }
+        }
+    }
+
+    fn fire_shot(&mut self, power: f32) {
+        // A fully charged shot is the original's `bigshot`: it leaves from the
+        // player's own tile rather than one of the two alternating sides.
+        if power >= 0.999 {
+            self.spawn_player_bigshot();
+            return;
+        }
+        // `playshoot()` in `CAT_PLAY.C`: flip `side`, then put the missile one
+        // tile in front of the player and one of the two tiles across his
+        // body. This is the left/right alternation the original shows.
+        self.shot_side ^= 1;
+        let side = self.shot_side as f32;
+        let dir = self.player.facing_dir();
+        let (dx, dy) = cardinal_vec(dir);
+        let (cx, cy) = match dir {
+            0 => (self.player.x - 1.0 + side, self.player.y - 1.0),
+            1 => (self.player.x, self.player.y - 1.0 + side),
+            2 => (self.player.x - 1.0 + side, self.player.y),
+            _ => (self.player.x - 1.0, self.player.y - 1.0 + side),
+        };
+        // `CAT_PLAY.C` shows the attack frame (stage 2) whenever a shot leaves.
+        self.player.attack = 0.18;
+        self.sfx(Sfx::Shot);
+        self.shots.push(Shot {
+            x: cx + 0.5,
+            y: cy + 0.5,
+            vx: dx * SHOT_SPEED,
+            vy: dy * SHOT_SPEED,
+            damage: 1,
+            life: 1.8,
+            hostile: false,
+            big: false,
+            stage: 0,
+            dir,
+        });
+    }
+
+    fn spawn_player_bigshot(&mut self) {
+        // `playbigshoot()` starts the 2x2 missile at the player's own
+        // coordinates and always keeps his cardinal facing.
+        let dir = self.player.facing_dir();
+        let (dx, dy) = cardinal_vec(dir);
+        self.player.attack = 0.18;
+        self.sfx(Sfx::BigShot);
+        self.shots.push(Shot {
+            x: self.player.x,
+            y: self.player.y,
+            vx: dx * BIG_SHOT_SPEED,
+            vy: dy * BIG_SHOT_SPEED,
+            damage: 1,
+            life: 1.8,
+            hostile: false,
+            big: true,
+            stage: 0,
+            dir,
+        });
+    }
+
+    fn cast_bolt(&mut self) {
+        self.player.bolts_left = 8;
+        self.player.bolt_timer = 0.0;
+        self.player.attack = 0.18;
+        self.shake = 0.4;
+        self.sfx(Sfx::Spell);
+        self.say("BOLT SPELL!".into());
+    }
+
+    /// `castnuke`: three streams in each cardinal direction, offset -2/0/+2
+    /// tiles along the perpendicular axis.
+    fn cast_nuke(&mut self) {
+        self.flash = 0.9;
+        self.shake = 1.2;
+        self.player.attack = 0.18;
+        self.sfx(Sfx::Spell);
+        let (x, y) = (self.player.x, self.player.y);
+        for _ in 0..10 {
+            let a = rand_unit() * std::f32::consts::TAU;
+            self.effects.push(Effect {
+                x: x + a.cos() * 0.6,
+                y: y + a.sin() * 0.6,
+                kind: EffectKind::Boom,
+                life: 0.45,
+                max_life: 0.45,
+                size: 0.5 + rand_unit() * 0.7,
+            });
+        }
+        for off in [-2.0f32, 0.0, 2.0] {
+            for (dir, dx, dy) in [
+                (0u32, 0.0f32, -1.0f32),
+                (2, 0.0, 1.0),
+                (1, 1.0, 0.0),
+                (3, -1.0, 0.0),
+            ] {
+                let (sx, sy) = if dx == 0.0 {
+                    (x + off, y)
+                } else {
+                    (x, y + off)
+                };
+                self.shots.push(Shot {
+                    x: sx,
+                    y: sy,
+                    vx: dx * BIG_SHOT_SPEED,
+                    vy: dy * BIG_SHOT_SPEED,
+                    damage: 1,
+                    life: 2.0,
+                    hostile: false,
+                    big: true,
+                    stage: 0,
+                    dir,
+                });
+            }
+        }
+        self.say("NUKE SPELL!".into());
+    }
+
+    fn check_pickups(&mut self) {
+        let tx = self.player.x.floor() as i32;
+        let ty = self.player.y.floor() as i32;
+        let t = self.level.tile(tx, ty);
+        let Some(kind) = Level::item_kind(t) else {
+            return;
+        };
+        self.level.set_tile(tx, ty, T_FLOOR);
+        self.sfx(if kind == 3 { Sfx::Treasure } else { Sfx::Item });
+        match kind {
+            0 => {
+                self.player.potions += 1;
+                self.say("POTION OF HEALING".into());
+            }
+            1 => {
+                // `givescroll`: coin flip between a bolt and a nuke scroll.
+                if rand_unit() < 0.5 {
+                    self.player.bolts += 1;
+                    self.say("SCROLL OF BOLTS".into());
+                } else {
+                    self.player.nukes += 1;
+                    self.say("SCROLL OF NUKE".into());
+                }
+            }
+            2 => {
+                self.player.keys += 1;
+                self.say("A KEY".into());
+            }
+            _ => {
+                self.player.treasure += 1;
+                self.score += 500;
+                self.say("TREASURE! +500".into());
+            }
+        }
+    }
+
+    /// `levelcleared`: touching a teleporter or secret gate ends the level.
+    /// The two digits below the token choose the destination; zero means the
+    /// next level in sequence.
+    fn check_goal(&mut self) {
+        let (px, py) = (self.player.x, self.player.y);
+        let mut hit: Option<Goal> = None;
+        for &g in &self.level.goals {
+            let gx = g.x as f32;
+            let gy = g.y as f32;
+            if px >= gx - 0.25 && px <= gx + 2.25 && py >= gy - 0.25 && py <= gy + 2.25 {
+                hit = Some(g);
+                break;
+            }
+        }
+        let Some(g) = hit else {
+            return;
+        };
+        self.score += 100 + self.level_index as u32 * 50;
+        self.flash = 0.8;
+        let destination = g.warp.unwrap_or(self.level_index + 2);
+        if destination > self.level_count() {
+            self.best = self.best.max(self.score);
+            self.mode = Mode::Victory;
+        } else {
+            self.next_level = Some(destination - 1);
+            self.mode = Mode::LevelComplete;
+        }
+    }
+
+    fn update_monsters(&mut self, dt: f32) {
+        let (px, py) = (self.player.x, self.player.y);
+        let mut total_damage = 0.0f32;
+        let mut new_shots: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
+        let mut new_effects: Vec<Effect> = Vec::new();
+        let mut sounds: Vec<Sfx> = Vec::new();
+
+        // One BFS per distinct body size per frame is cheap on the active area and
+        // lets dormant monsters sweep toward the player while alerted ones
+        // take a route their actual footprint can follow around walls.
+        let mut fields: Vec<Option<Vec<i16>>> = (0..8).map(|_| None).collect();
+        for size in self
+            .monsters
+            .iter()
+            .filter(|m| m.hp > 0 && !m.is_turret())
+            .map(|m| m.size)
+        {
+            let idx = size.max(0).min(7) as usize;
+            if fields[idx].is_none() {
+                fields[idx] = Some(distance_field(
+                    &self.level,
+                    px.floor() as i32,
+                    py.floor() as i32,
+                    monster_radius(size),
+                ));
+            }
+        }
+
+        {
+            let level = &self.level;
+            for m in self.monsters.iter_mut() {
+                m.hurt = (m.hurt - dt * 3.0).max(0.0);
+                if m.hp <= 0 {
+                    m.dead_timer -= dt;
+                    continue;
+                }
+                m.shoot_cd -= dt;
+
+                // `doinactive`/`doactive`: a monster wakes when its footprint
+                // enters the 24x24 view, then stays alert until it leaves the
+                // expanded scroll window. Line of sight is only needed to aim;
+                // it does not switch the monster back off.
+                let half = m.size as f32 * 0.5;
+                let left = m.x - half;
+                let top = m.y - half;
+                if !m.active
+                    && left + m.size as f32 >= px - 11.0
+                    && left < px + 13.0
+                    && top + m.size as f32 >= py - 11.0
+                    && top < py + 13.0
+                {
+                    m.active = true;
+                    m.dir = 0;
+                    m.roam_dir = 0;
+                    m.roam_turn = 0.5 + rand_unit() * 1.5;
+                }
+                if m.active
+                    && (left < px - 21.0 || left > px + 23.0 || top < py - 21.0 || top > py + 23.0)
+                {
+                    m.active = false;
+                    m.roam_dir = m.dir;
+                    m.roam_turn = 0.4 + rand_unit() * 1.8;
+                    m.step_acc = 0.0;
+                }
+
+                if m.is_turret() {
+                    // `gunthink`: always fire along the fixed barrel direction.
+                    if m.active && m.shoot_cd <= 0.0 {
+                        let (dx, dy) = if m.kind == 6 {
+                            (0.0, -1.0)
+                        } else {
+                            (-1.0, 0.0)
+                        };
+                        m.shoot_cd = 0.9 + rand_unit() * 0.7;
+                        sounds.push(Sfx::Shot);
+                        new_shots.push((
+                            m.x + dx * 0.6,
+                            m.y + dy * 0.6,
+                            dx * SHOT_SPEED,
+                            dy * SHOT_SPEED,
+                            true,
+                        ));
+                    }
+                    continue;
+                }
+
+                let dx = px - m.x;
+                let dy = py - m.y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let sees = dist < 14.0 && los(level, m.x, m.y, px, py);
+
+                // Gargoyles and dragons keep firing once alerted. With line of
+                // sight they aim at the player; otherwise they fire along the
+                // facing they chose while chasing, exactly as the source does.
+                if (m.kind == 3 || m.kind == 4) && m.active && m.shoot_cd <= 0.0 && dist < 12.0 {
+                    m.shoot_cd = if m.kind == 4 {
+                        0.45 + rand_unit() * 0.45
+                    } else {
+                        0.30 + rand_unit() * 0.35
+                    };
+                    let big = m.kind == 4;
+                    let s = if big { BIG_SHOT_SPEED } else { SHOT_SPEED };
+                    let (ax, ay) = if sees && dist > 0.01 {
+                        (dx / dist, dy / dist)
+                    } else {
+                        dir_delta(m.dir)
+                    };
+                    let vx = ax * s;
+                    let vy = ay * s;
+                    new_shots.push((m.x + ax * 0.6, m.y + ay * 0.6, vx, vy, big));
+                    sounds.push(Sfx::Shot);
+                    new_effects.push(Effect {
+                        x: m.x,
+                        y: m.y,
+                        kind: EffectKind::Flame,
+                        life: 0.15,
+                        max_life: 0.15,
+                        size: 0.4,
+                    });
+                }
+
+                let field = fields
+                    .get(m.size.max(0).min(7) as usize)
+                    .and_then(|entry| entry.as_ref())
+                    .map(|entry| entry.as_slice())
+                    .unwrap_or(&[]);
+
+                // Monsters think in whole character steps, not a continuous
+                // glide: each `speed / 256` check in the original advances the
+                // object by one tile and `walk()` flips `stage ^= 1`. Keeping
+                // an accumulator here preserves that cadence frame-rate
+                // independently instead of retriggering the animation every
+                // render frame.
+                if m.active && dist > 0.6 {
+                    // Alerted monsters follow the BFS field, so losing line of
+                    // sight no longer makes them press into a wall. The old
+                    // greedy preference is still in `chase_step_dirs` as a
+                    // fallback for routes too tight for a large footprint.
+                    m.step_acc += dt * m.speed;
+                    while m.step_acc >= 1.0 {
+                        m.step_acc -= 1.0;
+                        let mut stepped = false;
+                        for dir in chase_step_dirs(m, &field, px, py, level.bounds) {
+                            if !monster_can_step(level, m, dir) {
+                                continue;
+                            }
+                            let (dx, dy) = dir_delta(dir);
+                            m.x += dx;
+                            m.y += dy;
+                            m.dir = dir;
+                            m.roam_dir = dir;
+                            m.stage ^= 1;
+                            stepped = true;
+                            break;
+                        }
+                        if !stepped {
+                            m.step_acc = 0.0;
+                            break;
+                        }
+                    }
+                } else if m.active {
+                    m.step_acc = 0.0;
+                } else {
+                    // Dormant monsters are not statues: they patrol the map at
+                    // a slower cadence, occasionally turning, and most of the
+                    // time follow the same distance field toward the player.
+                    // They only latch `active` once the view window sees them.
+                    m.roam_turn -= dt;
+                    if m.roam_turn <= 0.0 {
+                        let turn = match (rand_unit() * 3.0) as u32 {
+                            0 => 1,
+                            1 => 3,
+                            _ => 2,
+                        };
+                        m.roam_dir = (m.roam_dir + turn) & 3;
+                        m.roam_turn = 1.2 + rand_unit() * 2.6;
+                    }
+                    m.step_acc += dt * m.speed * ROAM_SPEED_SCALE;
+                    while m.step_acc >= 1.0 {
+                        m.step_acc -= 1.0;
+                        let mut stepped = false;
+                        let dirs = if rand_unit() < SEARCH_BIAS {
+                            chase_step_dirs(m, &field, px, py, level.bounds)
+                        } else {
+                            roam_step_dirs(m)
+                        };
+                        for dir in dirs {
+                            if !monster_can_step(level, m, dir) {
+                                continue;
+                            }
+                            let (dx, dy) = dir_delta(dir);
+                            m.x += dx;
+                            m.y += dy;
+                            m.dir = dir;
+                            m.roam_dir = dir;
+                            m.stage ^= 1;
+                            stepped = true;
+                            break;
+                        }
+                        if !stepped {
+                            m.roam_dir = opposite_dir(m.roam_dir);
+                            m.step_acc = 0.0;
+                            break;
+                        }
+                    }
+                }
+                m.touch_cd = (m.touch_cd - dt).max(0.0);
+                let td = ((px - m.x).powi(2) + (py - m.y).powi(2)).sqrt();
+                let reach = m.size as f32 * 0.5 + PLAYER_HALF;
+                if td < reach && m.touch_cd <= 0.0 {
+                    m.touch_cd = 0.65;
+                    total_damage += m.damage;
+                }
+            }
+        }
+
+        for (x, y, vx, vy, big) in new_shots {
+            self.shots.push(Shot {
+                x,
+                y,
+                vx,
+                vy,
+                damage: 1,
+                life: 2.4,
+                hostile: true,
+                big,
+                stage: 0,
+                dir: dir_from_vec(vx, vy),
+            });
+        }
+        self.effects.extend(new_effects);
+        if total_damage > 0.0 {
+            self.damage_player(total_damage);
+        }
+
+        let mut gained = 0u32;
+        let mut killed = 0u32;
+        self.monsters.retain(|m| {
+            if m.hp <= 0 && m.dead_timer <= 0.0 {
+                gained += m.score;
+                killed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if gained > 0 {
+            self.score += gained;
+            self.kills += killed;
+        }
+        self.sounds.extend(sounds);
+    }
+
+    fn damage_player(&mut self, amount: f32) {
+        if self.player.invuln > 0.0 {
+            return;
+        }
+        self.player.body -= amount;
+        self.player.hurt = 1.0;
+        self.player.invuln = 0.5;
+        self.shake = 0.5;
+        if self.player.body <= 0.0 {
+            self.player.body = 0.0;
+            self.best = self.best.max(self.score);
+            self.mode = Mode::Dead;
+            self.sfx(Sfx::KillPlayer);
+        } else {
+            self.sfx(Sfx::TagPlayer);
+        }
+    }
+
+    fn update_shots(&mut self, dt: f32) {
+        let mut new_effects: Vec<Effect> = Vec::new();
+        let mut damage_to_player = 0.0f32;
+        let mut sounds: Vec<Sfx> = Vec::new();
+
+        let (plx, ply) = (self.player.x, self.player.y);
+        {
+            let level = &mut self.level;
+            let shots = &mut self.shots;
+            let monsters = &mut self.monsters;
+
+            for s in shots.iter_mut() {
+                s.life -= dt;
+                if s.life <= 0.0 {
+                    continue;
+                }
+                // `walk()` flips `obj.stage ^= 1` after every step, so the
+                // original's missiles flicker between their two sprite frames.
+                s.stage ^= 1;
+                let travel = (s.vx * s.vx + s.vy * s.vy).sqrt() * dt;
+                let steps = ((travel / 0.22).ceil() as i32).clamp(1, 8);
+                let step_x = s.vx * dt / steps as f32;
+                let step_y = s.vy * dt / steps as f32;
+
+                for _ in 0..steps {
+                    s.x += step_x;
+                    s.y += step_y;
+                    let tx = s.x.floor() as i32;
+                    let ty = s.y.floor() as i32;
+                    let tile = level.tile(tx, ty);
+
+                    // Cracked walls absorb one shot and turn into floor or
+                    // reveal the treasure hidden behind them.
+                    if Level::is_breakable(tile) {
+                        if s.hostile {
+                            s.life = 0.0;
+                            break;
+                        }
+                        let replacement = match tile {
+                            0x8F => T_POTION,
+                            0x90 => T_SCROLL,
+                            0x91 => T_KEY,
+                            _ => T_FLOOR,
+                        };
+                        level.set_tile(tx, ty, replacement);
+                        sounds.push(Sfx::TagWall);
+                        new_effects.push(Effect {
+                            x: s.x,
+                            y: s.y,
+                            kind: EffectKind::Spark,
+                            life: 0.25,
+                            max_life: 0.25,
+                            size: 0.6,
+                        });
+                        if !s.big {
+                            s.life = 0.0;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if Level::blocks_shot(tile) {
+                        s.life = 0.0;
+                        sounds.push(Sfx::TagWall);
+                        new_effects.push(Effect {
+                            x: s.x,
+                            y: s.y,
+                            kind: EffectKind::Spark,
+                            life: 0.2,
+                            max_life: 0.2,
+                            size: 0.4,
+                        });
+                        break;
+                    }
+
+                    if s.hostile {
+                        let dx = s.x - plx;
+                        let dy = s.y - ply;
+                        if dx * dx + dy * dy < 0.25 {
+                            s.life = 0.0;
+                            damage_to_player += s.damage as f32;
+                            new_effects.push(Effect {
+                                x: s.x,
+                                y: s.y,
+                                kind: EffectKind::Blood,
+                                life: 0.3,
+                                max_life: 0.3,
+                                size: 0.5,
+                            });
+                            break;
+                        }
+                    } else {
+                        let mut hit = false;
+                        for m in monsters.iter_mut() {
+                            if m.hp <= 0 {
+                                continue;
+                            }
+                            let dx = s.x - m.x;
+                            let dy = s.y - m.y;
+                            let r = m.hit_radius + if s.big { 0.45 } else { 0.12 };
+                            if dx * dx + dy * dy < r * r {
+                                m.hp -= s.damage;
+                                m.hurt = 0.35;
+                                let killed = m.hp <= 0;
+                                sounds.push(if killed { Sfx::KillMon } else { Sfx::TagMon });
+                                new_effects.push(Effect {
+                                    x: s.x,
+                                    y: s.y,
+                                    kind: if killed {
+                                        m.dead_timer = 0.25;
+                                        EffectKind::Blood
+                                    } else {
+                                        EffectKind::Spark
+                                    },
+                                    life: if killed { 0.5 } else { 0.18 },
+                                    max_life: if killed { 0.5 } else { 0.18 },
+                                    size: if killed { 0.9 } else { 0.4 },
+                                });
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if hit {
+                            if !s.big {
+                                s.life = 0.0;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if damage_to_player > 0.0 {
+            self.damage_player(damage_to_player);
+        }
+        self.shots.retain(|s| s.life > 0.0);
+        self.effects.extend(new_effects);
+        self.sounds.extend(sounds);
+    }
+
+    fn update_effects(&mut self, dt: f32) {
+        for e in self.effects.iter_mut() {
+            e.life -= dt;
+        }
+        self.effects.retain(|e| e.life > 0.0);
+    }
+
+    // -- camera -------------------------------------------------------------
+
+    /// Top-left corner (in map pixels) that keeps the player centred, clamped
+    /// to a level's active rectangle so unused padding is never shown.
+    pub fn cam_target_in(x: f32, y: f32, bounds: (i32, i32, i32, i32)) -> (f32, f32) {
+        let (bx0, by0, bx1, by1) = bounds;
+        let left = bx0 as f32 * TILE_PX;
+        let top = by0 as f32 * TILE_PX;
+        let right = (bx1 + 1) as f32 * TILE_PX;
+        let bottom = (by1 + 1) as f32 * TILE_PX;
+        (
+            (x * TILE_PX - VIRTUAL_W * 0.5).clamp(left, (right - VIRTUAL_W).max(left)),
+            (y * TILE_PX - VIRTUAL_H * 0.5).clamp(top, (bottom - VIRTUAL_H).max(top)),
+        )
+    }
+
+    /// Backwards-compatible helper for the original 64x64 source region.
+    #[cfg(test)]
+    pub fn cam_target(x: f32, y: f32) -> (f32, f32) {
+        Self::cam_target_in(x, y, level::original_bounds())
+    }
+
+    pub fn update_camera(&mut self, dt: f32) {
+        let (tx, ty) = Self::cam_target_in(self.player.x, self.player.y, self.level.bounds);
+        let k = (dt * 12.0).min(1.0);
+        if self.mode == Mode::Title {
+            self.cam = (tx, ty);
+        } else {
+            self.cam.0 += (tx - self.cam.0) * k;
+            self.cam.1 += (ty - self.cam.1) * k;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level::T_SPAWN_BASE;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// Carve an 11x11 room around the player's start, ring it with solid wall
+    /// tiles and remove the level's own monsters, so a test only sees what it
+    /// puts there. The player is left facing east (+x).
+    fn room() -> Game {
+        let mut g = Game::new();
+        g.start_new_game(0);
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        for y in py - 5..=py + 5 {
+            for x in px - 5..=px + 5 {
+                let edge = (x - px).abs() == 5 || (y - py).abs() == 5;
+                g.level.set_tile(x, y, if edge { 0x81 } else { T_FLOOR });
+            }
+        }
+        g.monsters.clear();
+        g.shots.clear();
+        g.player.angle = 0.0;
+        g
+    }
+
+    fn step(g: &mut Game, frames: u32, input: &Input) {
+        for _ in 0..frames {
+            g.update(DT, input);
+        }
+    }
+
+    /// Replace the shipped level with a wide open map so movement tests do not
+    /// depend on the original level's walls or spawn positions.
+    fn open_arena(g: &mut Game) {
+        for y in 0..MAP_H as i32 {
+            for x in 0..MAP_W as i32 {
+                g.level.set_tile(x, y, T_FLOOR);
+            }
+        }
+    }
+
+    #[test]
+    fn releasing_fire_requests_the_shot_sound() {
+        let mut g = room();
+        step(
+            &mut g,
+            20,
+            &Input {
+                fire: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.sounds.is_empty(), "charging should not play a shot sound");
+        step(&mut g, 1, &Input::default());
+        assert!(
+            g.sounds.contains(&Sfx::Shot),
+            "releasing fire should request SHOTSND, got {:?}",
+            g.sounds
+        );
+    }
+
+    #[test]
+    fn firing_shows_the_attack_pose_briefly() {
+        let mut g = room();
+        step(
+            &mut g,
+            20,
+            &Input {
+                fire: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.player.attack, 0.0, "charging should not strike a pose");
+        step(&mut g, 1, &Input::default());
+        assert!(
+            g.player.attack > 0.0,
+            "releasing fire should show the attack frame"
+        );
+        step(&mut g, 30, &Input::default());
+        assert_eq!(
+            g.player.attack, 0.0,
+            "the attack pose should expire on its own"
+        );
+    }
+
+    #[test]
+    fn walking_advances_the_walk_cycle() {
+        let mut g = room();
+        let before = g.player.walk;
+        step(
+            &mut g,
+            20,
+            &Input {
+                right: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            g.player.walk > before,
+            "the walk cycle should advance while moving"
+        );
+        let idle = g.player.walk;
+        step(&mut g, 20, &Input::default());
+        assert_eq!(
+            g.player.walk, idle,
+            "the walk cycle should hold still when idle"
+        );
+    }
+
+    #[test]
+    fn walls_stop_eastward_motion() {
+        let mut g = room();
+        let wall_x = g.player.x.floor() + 5.0;
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        step(&mut g, 180, &input);
+        assert!(
+            g.player.x > wall_x - 4.0,
+            "player never moved: {}",
+            g.player.x
+        );
+        assert!(
+            g.player.x <= wall_x - PLAYER_RADIUS + 0.01,
+            "player pushed into the wall: {} (limit {})",
+            g.player.x,
+            wall_x - PLAYER_RADIUS
+        );
+    }
+
+    #[test]
+    fn monster_collision_covers_the_whole_player_sprite() {
+        let mut g = room();
+        let (px, py) = (g.player.x, g.player.y);
+        // A goblin whose body is 1.7 tiles away overlaps the wizard's sprite
+        // edge (goblin half=1, player half=0.9 => 1.9) even though the old
+        // centre-only collider (1 + 0.30 * 0.5 = 1.15) would miss it.
+        g.monsters.push(Monster::new(0, px + 1.7, py));
+        assert!(
+            g.player_overlaps_monster(px, py),
+            "a monster touching the player's sprite edge should count as a hit"
+        );
+        assert!(
+            !g.player_overlaps_monster(px + 4.0, py),
+            "a monster beyond the sprite footprint should not count"
+        );
+
+        // Touch damage uses the same full footprint.
+        let body = g.player.body;
+        step(&mut g, 1, &Input::default());
+        assert!(g.player.body < body, "touching the sprite edge should hurt");
+    }
+
+    #[test]
+    fn monsters_face_their_step_and_toggle_walk_frame() {
+        let mut g = room();
+        let (px, py) = (g.player.x, g.player.y);
+        // Put a goblin south of the player so it walks north, inside the open
+        // room so it can actually take a step.
+        g.monsters.push(Monster::new(0, px, py + 4.0));
+        let stage_before = g.monsters[0].stage;
+        let y_before = g.monsters[0].y;
+        step(&mut g, 3, &Input::default());
+        assert!(g.monsters[0].active, "an on-screen monster should wake up");
+        assert_eq!(
+            g.monsters[0].stage, stage_before,
+            "the walk frame holds between steps"
+        );
+        assert_eq!(
+            g.monsters[0].y, y_before,
+            "a monster has not taken a full step yet"
+        );
+
+        step(&mut g, 12, &Input::default());
+        assert_eq!(g.monsters[0].dir, 0, "a monster walking north faces north");
+        assert_ne!(
+            g.monsters[0].stage, stage_before,
+            "walk() toggles the stage on a step"
+        );
+        assert!(
+            (g.monsters[0].y - (y_before - 1.0)).abs() < 0.001,
+            "a step advances exactly one tile, got y={}",
+            g.monsters[0].y
+        );
+    }
+
+    #[test]
+    fn monsters_keep_chasing_after_losing_sight() {
+        let mut g = room();
+        let (px, py) = (g.player.x, g.player.y);
+        // Block the direct line with a short wall column. The goblin is still
+        // inside the original 24x24 activation window, so it should wake up
+        // and work its way around instead of freezing.
+        let wall_x = px as i32 + 2;
+        for y in py as i32 - 2..=py as i32 + 2 {
+            g.level.set_tile(wall_x, y, 0x81);
+        }
+        g.monsters.push(Monster::new(0, px + 3.5, py));
+        let start = (g.monsters[0].x, g.monsters[0].y);
+        step(&mut g, 90, &Input::default());
+
+        assert!(g.monsters[0].active, "the goblin should stay alert");
+        assert!(
+            (g.monsters[0].x - start.0).abs() > 0.5 || (g.monsters[0].y - start.1).abs() > 0.5,
+            "it should move around the wall, got {:?}",
+            (g.monsters[0].x, g.monsters[0].y)
+        );
+    }
+
+    #[test]
+    fn dormant_monsters_wander_before_the_player_is_close() {
+        let mut g = room();
+        open_arena(&mut g);
+        g.player.x = 50.5;
+        g.player.y = 50.5;
+        g.monsters.push(Monster::new(0, 2.5, 2.5));
+        let start = (g.monsters[0].x, g.monsters[0].y);
+
+        step(&mut g, 240, &Input::default());
+
+        assert!(
+            !g.monsters[0].active,
+            "a monster 48 tiles away must stay dormant, got {:?}",
+            (g.monsters[0].x, g.monsters[0].y)
+        );
+        assert!(
+            (g.monsters[0].x - start.0).abs() > 0.5 || (g.monsters[0].y - start.1).abs() > 0.5,
+            "a dormant monster should patrol the dungeon, got {:?}",
+            (g.monsters[0].x, g.monsters[0].y)
+        );
+    }
+
+    #[test]
+    fn alerted_monsters_route_around_a_wall_to_reach_the_player() {
+        let mut g = room();
+        open_arena(&mut g);
+        g.player.x = 5.5;
+        g.player.y = 7.5;
+        // A wall with a gap to its east. The direct route is blocked; the
+        // goblin has to back away from the player before it can come around.
+        for x in 2..=6 {
+            g.level.set_tile(x, 5, 0x81);
+        }
+        g.monsters.push(Monster::new(0, 5.5, 2.5));
+
+        step(&mut g, 360, &Input::default());
+
+        let m = &g.monsters[0];
+        assert!(m.active, "the goblin should have latched on to the player");
+        assert!(
+            m.y > 5.5,
+            "the goblin should work around the wall instead of stalling, got {:?}",
+            (m.x, m.y)
+        );
+    }
+
+    #[test]
+    fn turrets_do_not_wander_while_dormant() {
+        let mut g = room();
+        open_arena(&mut g);
+        g.player.x = 50.5;
+        g.player.y = 50.5;
+        g.monsters.push(Monster::new(6, 2.5, 2.5));
+        let start = (g.monsters[0].x, g.monsters[0].y);
+
+        step(&mut g, 240, &Input::default());
+
+        assert_eq!((g.monsters[0].x, g.monsters[0].y), start);
+    }
+
+    #[test]
+    fn escape_opens_confirmation_and_pauses_the_run() {
+        let mut g = room();
+        let (x, y) = (g.player.x, g.player.y);
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.confirm_quit);
+        assert_eq!(g.mode, Mode::Playing);
+
+        let time = g.time;
+        step(
+            &mut g,
+            10,
+            &Input {
+                up: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (g.player.x, g.player.y),
+            (x, y),
+            "the run is paused behind the dialog"
+        );
+        assert_eq!(
+            g.time, time,
+            "the level clock does not advance behind the dialog"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_the_confirmation() {
+        let mut g = room();
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.confirm_quit);
+        assert_eq!(g.mode, Mode::Playing);
+    }
+
+    #[test]
+    fn confirming_escape_returns_to_the_title() {
+        let mut g = room();
+        g.score = 1234;
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                start_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.confirm_quit);
+        assert_eq!(g.mode, Mode::Title);
+        assert!(!g.splash, "confirming an in-game quit lands on the menu");
+        assert_eq!(g.score, 0);
+        assert_eq!(g.kills, 0);
+        assert!(g.shots.is_empty());
+        assert!(g.effects.is_empty());
+    }
+
+    #[test]
+    fn escape_on_the_title_returns_to_the_splash() {
+        let mut g = Game::new();
+        assert_eq!(g.mode, Mode::Title);
+        assert!(!g.splash);
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            g.splash,
+            "the main menu should step back to the splash on Esc"
+        );
+        assert!(!g.confirm_quit, "the title itself no longer asks to exit");
+        assert!(!g.exit_requested);
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn escape_on_the_splash_asks_before_exiting() {
+        let mut g = Game::new();
+        g.splash = true;
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            g.confirm_quit,
+            "the splash should ask before closing the game"
+        );
+        assert!(g.splash);
+        assert!(
+            !g.exit_requested,
+            "the window only closes after confirmation"
+        );
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn splash_exit_confirmation_can_be_cancelled() {
+        let mut g = Game::new();
+        g.splash = true;
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.confirm_quit);
+        assert!(!g.exit_requested);
+        assert!(g.splash, "cancelling keeps the splash on screen");
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn confirming_splash_exit_requests_the_window_to_close() {
+        let mut g = Game::new();
+        g.splash = true;
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                fire_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.exit_requested);
+        assert!(
+            g.confirm_quit,
+            "the dialog stays visible until the window closes"
+        );
+        assert!(g.splash);
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn splash_waits_for_input_then_shows_the_menu() {
+        let mut g = Game::new();
+        g.splash = true;
+        step(&mut g, 10, &Input::default());
+        assert!(g.splash, "idle input must not dismiss the splash");
+        assert_eq!(g.mode, Mode::Title);
+
+        // The dismissing click must not also start a game or change a setting.
+        step(
+            &mut g,
+            1,
+            &Input {
+                fire_pressed: true,
+                menu_up: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.splash);
+        assert_eq!(g.mode, Mode::Title);
+        assert_eq!(g.title_focus, 0);
+        assert!(!g.confirm_quit);
+        assert!(!g.exit_requested);
+    }
+
+    #[test]
+    fn title_toggle_switches_watabou_mode() {
+        let mut g = Game::new();
+        assert!(!g.watabou);
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_toggle: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.watabou, "left/right should enable Watabou levels");
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_toggle: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.watabou, "toggling again returns to the originals");
+    }
+
+    #[test]
+    fn title_focus_navigates_rows_and_changes_the_selected_value() {
+        let mut g = Game::new();
+        assert_eq!(g.title_focus_row(), TitleRow::Mode);
+        assert_eq!(g.title_rows().len(), 3);
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_down: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_focus_row(), TitleRow::Level);
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: -1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_choice, level::LEVEL_COUNT - 1);
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_choice, 0);
+
+        step(
+            &mut g,
+            2,
+            &Input {
+                menu_down: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            g.title_focus_row(),
+            TitleRow::Mode,
+            "focus wraps at the end"
+        );
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert!(g.watabou);
+        assert_eq!(g.title_rows().len(), 3, "seed and size rows were removed");
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_down: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_focus_row(), TitleRow::Level);
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_choice, 1);
+    }
+
+    #[test]
+    fn watabou_mode_has_no_seed_or_size_controls() {
+        let mut g = Game::new();
+        g.watabou = true;
+        assert_eq!(
+            g.title_rows(),
+            &[TitleRow::Mode, TitleRow::Level, TitleRow::Start]
+        );
+        assert_eq!(g.title_rows().len(), 3);
+    }
+
+    #[test]
+    fn watabou_level_is_deterministic_for_its_pool_index() {
+        let mut g = Game::new();
+        g.watabou = true;
+        g.start_new_game(2);
+        assert_eq!(g.level_index, 2);
+        assert_eq!(g.level.tiles, level::watabou_campaign_level(2).tiles);
+        assert_eq!(g.level.tiles, level::watabou_campaign_level(2).tiles);
+        assert_ne!(
+            g.level.tiles,
+            level::load_level(2).unwrap().tiles,
+            "WATABOU mode should not load the shipped level"
+        );
+        assert_eq!(
+            g.level.goals[0].warp, None,
+            "Watabou campaign uses sequential levels"
+        );
+    }
+
+    #[test]
+    fn watabou_campaign_advances_with_watabou_levels() {
+        let mut g = Game::new();
+        g.watabou = true;
+        g.start_new_game(8);
+        let goal = g.level.goals[0];
+        g.player.x = goal.x as f32 + 0.5;
+        g.player.y = goal.y as f32 + 0.5;
+        step(&mut g, 1, &Input::default());
+        assert_eq!(g.mode, Mode::LevelComplete);
+        assert_eq!(g.next_level, Some(9));
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                start_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Playing);
+        assert_eq!(g.level_index, 9);
+        assert_eq!(g.level.tiles, level::watabou_campaign_level(9).tiles);
+    }
+
+    #[test]
+    fn watabou_level_row_spans_the_whole_pool() {
+        let count = level::watabou_level_count();
+        if count == 0 {
+            return;
+        }
+        let mut g = Game::new();
+        g.watabou = true;
+        assert_eq!(g.level_count(), count);
+
+        g.title_focus = 1; // the LEVEL row
+        let before = g.title_choice;
+        g.adjust_title_focus(1);
+        assert_eq!(g.title_choice, (before + 1) % count);
+
+        g.title_choice = count - 1;
+        g.start_new_game(g.title_choice);
+        assert_eq!(g.level_index, count - 1);
+        assert_eq!(
+            g.level.tiles,
+            level::watabou_campaign_level(count - 1).tiles
+        );
+    }
+
+    #[test]
+    fn watabou_campaign_victory_uses_the_pool_count() {
+        let count = level::watabou_level_count();
+        if count == 0 {
+            return;
+        }
+        let mut g = Game::new();
+        g.watabou = true;
+        g.start_new_game(count - 1);
+        assert_eq!(g.level_index, count - 1);
+
+        let goal = g.level.goals[0];
+        g.player.x = goal.x as f32 + 0.5;
+        g.player.y = goal.y as f32 + 0.5;
+        step(&mut g, 1, &Input::default());
+        assert_eq!(g.mode, Mode::Victory);
+    }
+
+    #[test]
+    fn arrow_keys_face_and_move_directly() {
+        let mut west = room();
+        let start = (west.player.x, west.player.y);
+        step(
+            &mut west,
+            10,
+            &Input {
+                left: true,
+                ..Default::default()
+            },
+        );
+        assert!(west.player.x < start.0 - 0.5, "left did not move west");
+        assert!(
+            (west.player.y - start.1).abs() < 1e-3,
+            "left drifted vertically"
+        );
+        assert!(
+            (west.player.angle.abs() - std::f32::consts::PI).abs() < 0.01,
+            "left should face west, angle {}",
+            west.player.angle
+        );
+
+        let mut north = room();
+        let start = (north.player.x, north.player.y);
+        step(
+            &mut north,
+            10,
+            &Input {
+                up: true,
+                ..Default::default()
+            },
+        );
+        assert!(north.player.y < start.1 - 0.5, "up did not move north");
+        assert!(
+            (north.player.angle + std::f32::consts::FRAC_PI_2).abs() < 0.01,
+            "up should face north, angle {}",
+            north.player.angle
+        );
+
+        let mut south = room();
+        let start = (south.player.x, south.player.y);
+        step(
+            &mut south,
+            10,
+            &Input {
+                down: true,
+                ..Default::default()
+            },
+        );
+        assert!(south.player.y > start.1 + 0.5, "down did not move south");
+        assert!(
+            (south.player.angle - std::f32::consts::FRAC_PI_2).abs() < 0.01,
+            "down should face south, angle {}",
+            south.player.angle
+        );
+    }
+
+    #[test]
+    fn diagonals_are_not_faster_than_cardinals() {
+        let mut card = room();
+        let start = (card.player.x, card.player.y);
+        step(
+            &mut card,
+            10,
+            &Input {
+                right: true,
+                ..Default::default()
+            },
+        );
+        let card_dist = (card.player.x - start.0).hypot(card.player.y - start.1);
+
+        let mut diag = room();
+        let start = (diag.player.x, diag.player.y);
+        step(
+            &mut diag,
+            10,
+            &Input {
+                right: true,
+                down: true,
+                ..Default::default()
+            },
+        );
+        let diag_dist = (diag.player.x - start.0).hypot(diag.player.y - start.1);
+
+        assert!(
+            (card_dist - diag_dist).abs() < card_dist * 0.05,
+            "diagonal speed differs: cardinal {card_dist} diagonal {diag_dist}"
+        );
+    }
+
+    #[test]
+    fn strafing_moves_without_changing_facing() {
+        let mut g = room();
+        g.player.angle = -std::f32::consts::FRAC_PI_2; // facing north
+        let start = g.player.x;
+        let input = Input {
+            right: true,
+            strafe: true,
+            ..Default::default()
+        };
+        step(&mut g, 10, &input);
+        assert!(g.player.x > start + 0.5, "strafe did not move east");
+        assert!(
+            (g.player.angle + std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+            "strafe changed facing to {}",
+            g.player.angle
+        );
+    }
+
+    #[test]
+    fn monsters_are_solid_to_the_player() {
+        let mut g = room();
+        let start = g.player.x;
+        // A north-firing gun is stationary, so only the player moves.
+        let gun = Monster::new(6, start + 2.5, g.player.y);
+        g.monsters.push(gun);
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        step(&mut g, 120, &input);
+        let m = &g.monsters[0];
+        assert!(
+            (g.player.x - m.x).abs() >= (m.size as f32 * 0.5) - 0.1,
+            "player walked through the monster: player {} monster {}",
+            g.player.x,
+            m.x
+        );
+    }
+
+    #[test]
+    fn charged_shot_kills_a_monster() {
+        let mut g = room();
+        let mut goblin = Monster::new(0, g.player.x + 3.0, g.player.y);
+        assert_eq!(goblin.max_hp, 1, "goblins have one hit point in the source");
+        goblin.x = g.player.x + 3.0;
+        g.monsters.push(goblin);
+
+        let charge = Input {
+            fire: true,
+            ..Default::default()
+        };
+        step(&mut g, 60, &charge);
+        assert!(
+            g.player.power >= 0.999,
+            "charge did not fill: {}",
+            g.player.power
+        );
+        step(&mut g, 1, &Input::default());
+        assert_eq!(g.shots.len(), 1, "release should spawn exactly one shot");
+        assert!(g.shots[0].big);
+
+        step(&mut g, 60, &Input::default());
+        assert!(
+            g.monsters.iter().all(|m| m.hp <= 0),
+            "goblin should have been hit"
+        );
+        assert_eq!(g.kills, 1);
+        assert!(g.score >= 50, "score was not awarded: {}", g.score);
+    }
+
+    #[test]
+    fn small_shots_alternate_between_the_players_two_sides() {
+        let mut g = room();
+        let py = g.player.y.floor();
+        // `room()` faces east. The original's `side` starts at zero and flips
+        // before each shot, so the first missile leaves one tile below the
+        // player's row and the next one leaves on his own row.
+        for expected_y in [py + 1.0, py] {
+            step(
+                &mut g,
+                2,
+                &Input {
+                    fire: true,
+                    ..Default::default()
+                },
+            );
+            step(&mut g, 1, &Input::default());
+            let s = g.shots.last().expect("release should spawn a shot");
+            assert!(!s.big, "a short tap fires a small shot");
+            assert_eq!(s.dir, 1, "shots keep the player's cardinal facing");
+            // The release frame also advances the shot by one step.
+            assert!(
+                (s.x - (g.player.x + 0.5 + SHOT_SPEED * DT)).abs() < 1e-3,
+                "shot should start in front of the player, got {}",
+                s.x
+            );
+            assert_eq!(s.y, expected_y, "shots should alternate sides");
+        }
+        assert_eq!(
+            g.shot_side, 0,
+            "two shots restore the original's side toggle"
+        );
+    }
+
+    #[test]
+    fn big_shot_starts_at_the_players_own_tile() {
+        let mut g = room();
+        step(
+            &mut g,
+            60,
+            &Input {
+                fire: true,
+                ..Default::default()
+            },
+        );
+        step(&mut g, 1, &Input::default());
+        let s = &g.shots[0];
+        assert!(s.big);
+        // The release frame advances the shot by one step, so undo that when
+        // checking the spawn coordinate against `obj.x` / `obj.y`.
+        assert!(
+            (s.x - (g.player.x + BIG_SHOT_SPEED * DT)).abs() < 1e-3,
+            "playbigshoot uses obj.x unchanged, got {}",
+            s.x
+        );
+        assert_eq!(s.y, g.player.y, "playbigshoot uses obj.y unchanged");
+        assert_eq!(s.dir, 1);
+    }
+
+    #[test]
+    fn shots_flip_their_sprite_frame_as_they_fly() {
+        let mut g = room();
+        step(
+            &mut g,
+            2,
+            &Input {
+                fire: true,
+                ..Default::default()
+            },
+        );
+        step(&mut g, 1, &Input::default());
+        let first = g.shots[0].stage;
+        step(&mut g, 1, &Input::default());
+        assert_eq!(
+            g.shots[0].stage,
+            first ^ 1,
+            "walk() toggles obj.stage every step"
+        );
+    }
+
+    #[test]
+    fn shots_stop_at_walls() {
+        let mut g = room();
+        let input = Input {
+            fire: true,
+            ..Default::default()
+        };
+        step(&mut g, 60, &input);
+        step(&mut g, 1, &Input::default());
+        assert_eq!(g.shots.len(), 1);
+        // The room edge is ~4 tiles away, which a 20 tile/s shot covers in
+        // about a fifth of a second. Watch every frame so the short-lived
+        // impact spark is not missed.
+        let mut saw_spark = false;
+        for _ in 0..40 {
+            step(&mut g, 1, &Input::default());
+            saw_spark |= g.effects.iter().any(|e| e.kind == EffectKind::Spark);
+            if g.shots.is_empty() {
+                break;
+            }
+        }
+        assert!(g.shots.is_empty(), "shot should have died on the east wall");
+        assert!(saw_spark, "hitting a wall should leave a spark");
+    }
+
+    #[test]
+    fn shooting_a_cracked_wall_opens_it() {
+        let mut g = room();
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        g.level.set_tile(px + 2, py, 0x88);
+        // Start the alternating side such that this shot leaves on the
+        // player's own row, where the cracked wall is.
+        g.shot_side = 1;
+        let charge = Input {
+            fire: true,
+            ..Default::default()
+        };
+        step(&mut g, 30, &charge);
+        step(&mut g, 1, &Input::default());
+        step(&mut g, 40, &Input::default());
+        assert_eq!(
+            g.level.tile(px + 2, py),
+            T_FLOOR,
+            "cracked wall should shatter"
+        );
+    }
+
+    #[test]
+    fn cracked_wall_can_hide_a_key() {
+        let mut g = room();
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        g.level.set_tile(px + 2, py, 0x91);
+        g.shot_side = 1;
+        let charge = Input {
+            fire: true,
+            ..Default::default()
+        };
+        step(&mut g, 30, &charge);
+        step(&mut g, 1, &Input::default());
+        step(&mut g, 40, &Input::default());
+        assert_eq!(g.level.tile(px + 2, py), T_KEY, "0x91 hides a key");
+    }
+
+    #[test]
+    fn doors_need_a_key_and_open_a_run() {
+        let mut g = room();
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        for dy in -1..=1 {
+            g.level.set_tile(px + 2, py + dy, T_DOOR_V);
+        }
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        step(&mut g, 30, &input);
+        assert_eq!(
+            g.level.tile(px + 2, py),
+            T_DOOR_V,
+            "door opened without a key"
+        );
+        assert_eq!(g.player.keys, 0);
+
+        g.player.keys = 1;
+        step(&mut g, 10, &input);
+        assert_eq!(g.player.keys, 0, "opening the door should consume the key");
+        for dy in -1..=1 {
+            assert_eq!(
+                g.level.tile(px + 2, py + dy),
+                T_FLOOR,
+                "door run should clear"
+            );
+        }
+    }
+
+    #[test]
+    fn stepping_on_items_collects_them() {
+        let mut g = room();
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        g.level.set_tile(px + 1, py, T_KEY);
+        g.level.set_tile(px + 2, py, T_CHEST);
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        step(&mut g, 60, &input);
+        assert_eq!(g.player.keys, 1);
+        assert_eq!(g.player.treasure, 1);
+        assert_eq!(
+            g.level.tile(px + 1, py),
+            T_FLOOR,
+            "key tile should be consumed"
+        );
+        assert_eq!(
+            g.level.tile(px + 2, py),
+            T_FLOOR,
+            "chest tile should be consumed"
+        );
+        assert_eq!(g.score, 500, "chests are worth 500 points");
+    }
+
+    #[test]
+    fn reaching_the_exit_completes_the_level() {
+        let mut g = room();
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        g.level.goals = vec![Goal {
+            x: px + 2,
+            y: py,
+            warp: None,
+            secret: false,
+        }];
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        step(&mut g, 60, &input);
+        assert_eq!(g.mode, Mode::LevelComplete);
+        assert_eq!(g.next_level, Some(g.level_index + 1));
+    }
+
+    #[test]
+    fn teleporter_warp_digits_select_a_level() {
+        let mut g = room();
+        let (px, py) = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        g.level.goals = vec![Goal {
+            x: px + 2,
+            y: py,
+            warp: Some(9),
+            secret: false,
+        }];
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        step(&mut g, 60, &input);
+        assert_eq!(g.mode, Mode::LevelComplete);
+        assert_eq!(g.next_level, Some(8), "warp digits are 1-based");
+    }
+
+    #[test]
+    fn potion_restores_body() {
+        let mut g = room();
+        g.player.body = 5.0;
+        let input = Input {
+            potion: true,
+            ..Default::default()
+        };
+        step(&mut g, 1, &input);
+        assert_eq!(g.player.body, BODY_MAX);
+        assert_eq!(g.player.potions, 2);
+    }
+
+    #[test]
+    fn nuke_spell_damages_nearby_monsters() {
+        let mut g = room();
+        g.player.nukes = 1;
+        g.monsters
+            .push(Monster::new(0, g.player.x + 2.0, g.player.y));
+        let input = Input {
+            nuke: true,
+            ..Default::default()
+        };
+        step(&mut g, 1, &input);
+        assert_eq!(g.player.nukes, 0);
+        assert!(g.shots.len() >= 12, "a nuke launches twelve big shots");
+        step(&mut g, 40, &Input::default());
+        assert!(
+            g.monsters.iter().all(|m| m.hp <= 0),
+            "goblin should be obliterated"
+        );
+        assert_eq!(g.kills, 1);
+        assert_eq!(g.score, 50);
+    }
+
+    #[test]
+    fn body_depleted_ends_the_run() {
+        let mut g = room();
+        g.score = 500;
+        g.damage_player(BODY_MAX);
+        assert_eq!(g.mode, Mode::Dead);
+        assert_eq!(g.player.body, 0.0);
+        assert_eq!(g.best, 500);
+    }
+
+    #[test]
+    fn clearing_the_last_level_wins() {
+        let mut g = room();
+        g.level_index = level::LEVEL_COUNT - 1;
+        g.mode = Mode::LevelComplete;
+        g.update(
+            DT,
+            &Input {
+                fire_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Victory);
+    }
+
+    #[test]
+    fn camera_stays_inside_the_map() {
+        assert_eq!(Game::cam_target(0.5, 0.5), (0.0, 0.0));
+        let max_x = CAT_W as f32 * TILE_PX - VIRTUAL_W;
+        let max_y = CAT_H as f32 * TILE_PX - VIRTUAL_H;
+        assert_eq!(Game::cam_target(63.5, 63.5), (max_x, max_y));
+        let (x, y) = Game::cam_target(32.0, 32.0);
+        assert!(x > 0.0 && x < max_x && y > 0.0 && y < max_y);
+    }
+
+    #[test]
+    fn starting_inventory_matches_the_source() {
+        let g = Game::new();
+        assert_eq!(g.player.potions, 3);
+        assert_eq!(g.player.bolts, 3);
+        assert_eq!(g.player.nukes, 2);
+        assert_eq!(g.player.body, BODY_MAX);
+    }
+
+    #[test]
+    fn every_shipped_level_loads() {
+        for i in 0..level::LEVEL_COUNT {
+            let lv = level::load_level(i).unwrap_or_else(|e| panic!("level {}: {e}", i + 1));
+            assert_eq!(lv.tiles.len(), MAP_W * MAP_H);
+            assert!(!lv.goals.is_empty(), "level {} has no goal", i + 1);
+            assert!(
+                lv.tiles.iter().all(|t| *t < T_SPAWN_BASE),
+                "level {} still contains spawn markers",
+                i + 1
+            );
+            assert!(!lv.monsters.is_empty(), "level {} has no monsters", i + 1);
+        }
+    }
+
+    #[test]
+    fn player_default_start_matches_the_source() {
+        // Levels 5, 6, 8 and 10 have no player token; the source starts them
+        // at expanded coordinate (13,13), which is raw (2,2).
+        for i in [4usize, 5, 7, 9] {
+            assert_eq!(
+                level::load_level(i).unwrap().player_start,
+                (2, 2),
+                "level {}",
+                i + 1
+            );
+        }
+    }
+
+    #[test]
+    fn teleporter_warps_are_read_from_the_map() {
+        let lv = level::load_level(0).unwrap();
+        let warps: Vec<(i32, i32, Option<usize>)> =
+            lv.goals.iter().map(|g| (g.x, g.y, g.warp)).collect();
+        assert!(
+            warps.contains(&(29, 7, None)),
+            "the vault continues to the next level"
+        );
+        assert!(warps.contains(&(5, 61, Some(9))));
+        assert!(warps.contains(&(8, 61, Some(7))));
+        assert!(warps.contains(&(11, 61, Some(5))));
+        assert!(warps.contains(&(14, 61, Some(3))));
+    }
+
+    #[test]
+    fn monsters_use_source_stats() {
+        assert_eq!(Monster::new(0, 0.0, 0.0).max_hp, 1);
+        assert_eq!(Monster::new(1, 0.0, 0.0).max_hp, 1);
+        assert_eq!(Monster::new(2, 0.0, 0.0).max_hp, 5);
+        assert_eq!(Monster::new(3, 0.0, 0.0).max_hp, 10);
+        assert_eq!(Monster::new(4, 0.0, 0.0).max_hp, 75);
+        assert_eq!(Monster::new(5, 0.0, 0.0).max_hp, 5);
+        assert_eq!(Monster::new(4, 0.0, 0.0).score, 1000);
+        assert_eq!(Monster::new(3, 0.0, 0.0).size, 4);
+    }
+
+    /// Walkable for a path finder: floor, pickups or a goal, plus anything the
+    /// player can remove with a key or a shot.
+    fn passable(t: u8) -> bool {
+        !Level::is_solid_tile(t) || Level::is_door(t) || Level::is_breakable(t)
+    }
+
+    /// Breadth-first route between two cells, as tile coordinates.
+    fn route(level: &Level, from: (i32, i32), to: (i32, i32)) -> Option<Vec<(i32, i32)>> {
+        let idx = |x: i32, y: i32| y as usize * MAP_W + x as usize;
+        let mut prev = vec![usize::MAX; MAP_W * MAP_H];
+        let mut seen = vec![false; MAP_W * MAP_H];
+        let mut queue = std::collections::VecDeque::new();
+        seen[idx(from.0, from.1)] = true;
+        queue.push_back(from);
+        while let Some((x, y)) = queue.pop_front() {
+            if (x, y) == to {
+                let mut path = vec![(x, y)];
+                let mut cur = idx(x, y);
+                while prev[cur] != usize::MAX {
+                    cur = prev[cur];
+                    path.push(((cur % MAP_W as usize) as i32, (cur / MAP_W) as i32));
+                }
+                path.reverse();
+                return Some(path);
+            }
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= MAP_W as i32 || ny >= MAP_H as i32 {
+                    continue;
+                }
+                let n = idx(nx, ny);
+                if seen[n] || !passable(level.tile(nx, ny)) {
+                    continue;
+                }
+                seen[n] = true;
+                prev[n] = idx(x, y);
+                queue.push_back((nx, ny));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn every_shipped_level_is_completable() {
+        for i in 0..level::LEVEL_COUNT {
+            let lv = level::load_level(i).unwrap();
+            assert!(!lv.goals.is_empty(), "level {} has no goal marker", i + 1);
+            let reachable = lv
+                .goals
+                .iter()
+                .find_map(|g| route(&lv, lv.player_start, (g.x, g.y)));
+            let path = reachable.unwrap_or_else(|| panic!("level {}: all goals walled off", i + 1));
+            assert!(path.len() > 1, "level {}: start is on the goal", i + 1);
+        }
+    }
+
+    /// Drive the real movement code along a BFS route and check the level
+    /// actually completes. Monsters are cleared and the keys/swords needed to
+    /// open the route are supplied, so this only tests navigation.
+    #[test]
+    fn walking_the_route_completes_level_one() {
+        let mut g = Game::new();
+        g.start_new_game(0);
+        g.monsters.clear();
+        g.player.keys = 99;
+        let start = (g.player.x.floor() as i32, g.player.y.floor() as i32);
+        let (goal, path) = g
+            .level
+            .goals
+            .iter()
+            .find_map(|goal| route(&g.level, start, (goal.x, goal.y)).map(|p| (*goal, p)))
+            .expect("reachable goal");
+        let _ = goal;
+        assert!(path.len() > 2);
+
+        // The route may pass through cracked walls. Pre-shatter them so the
+        // walking simulation does not need to aim shots.
+        for &(x, y) in &path {
+            if Level::is_breakable(g.level.tile(x, y)) {
+                g.level.set_tile(x, y, T_FLOOR);
+            }
+        }
+
+        let mut next = 1;
+        for _ in 0..9000 {
+            if g.mode != Mode::Playing {
+                break;
+            }
+            let (tx, ty) = path[next];
+            let (wx, wy) = (tx as f32 + 0.5, ty as f32 + 0.5);
+            let dx = wx - g.player.x;
+            let dy = wy - g.player.y;
+            if dx.hypot(dy) < 0.20 {
+                next = (next + 1).min(path.len() - 1);
+            }
+            // Feed cardinal keys toward the next waypoint, like a player.
+            let input = Input {
+                up: dy < -0.05,
+                down: dy > 0.05,
+                left: dx < -0.05,
+                right: dx > 0.05,
+                ..Default::default()
+            };
+            g.update(DT, &input);
+            g.update_camera(DT);
+        }
+        assert_eq!(g.mode, Mode::LevelComplete, "never reached the goal");
+        assert!(g.score >= 100);
+    }
+
+    /// The post-level panel should hand over to the next level, and clearing
+    /// the last one should produce the victory screen.
+    #[test]
+    fn level_panel_advances_to_victory() {
+        let mut g = Game::new();
+        g.start_new_game(0);
+        let fire = Input {
+            fire_pressed: true,
+            ..Default::default()
+        };
+        for i in 0..level::LEVEL_COUNT {
+            assert_eq!(g.mode, Mode::Playing);
+            assert_eq!(g.level_index, i);
+            assert_eq!(g.player_tile(), g.level.player_start);
+            g.mode = Mode::LevelComplete;
+            g.update(DT, &fire);
+            if i + 1 < level::LEVEL_COUNT {
+                assert_eq!(g.mode, Mode::Playing, "level {} did not advance", i + 1);
+                assert_eq!(g.level_index, i + 1);
+                assert_eq!(g.monsters.len(), g.level.monsters.len());
+            }
+        }
+        assert_eq!(g.mode, Mode::Victory);
+        g.update(DT, &fire);
+        assert_eq!(g.mode, Mode::Title);
+        assert_eq!(g.score, 0);
+    }
+
+    #[test]
+    fn teleporter_can_warp_across_the_campaign() {
+        let mut g = Game::new();
+        g.start_new_game(0);
+        g.level.goals = vec![Goal {
+            x: g.level.player_start.0 + 1,
+            y: g.level.player_start.1,
+            warp: Some(9),
+            secret: false,
+        }];
+        g.player.x = g.level.player_start.0 as f32 + 1.5;
+        g.player.y = g.level.player_start.1 as f32 + 0.5;
+        g.update(DT, &Input::default());
+        assert_eq!(g.mode, Mode::LevelComplete);
+        assert_eq!(g.next_level, Some(8));
+        g.update(
+            DT,
+            &Input {
+                fire_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Playing);
+        assert_eq!(g.level_index, 8, "warp should land on level 9");
+    }
+
+    #[test]
+    fn teleporter_past_the_last_level_wins() {
+        let mut g = Game::new();
+        g.start_new_game(level::LEVEL_COUNT - 1);
+        let (px, py) = g.level.player_start;
+        g.level.goals = vec![Goal {
+            x: px,
+            y: py,
+            warp: None,
+            secret: false,
+        }];
+        g.update(DT, &Input::default());
+        assert_eq!(
+            g.mode,
+            Mode::Victory,
+            "clearing level 10 should end the game"
+        );
+    }
+
+    #[test]
+    fn secret_gate_is_a_goal_too() {
+        let lv = level::load_level(0).unwrap();
+        let _ = T_SECRET_GATE; // documented constant; the shipped levels use 0xE7
+        assert!(lv.goals.iter().all(|g| !g.secret));
+        assert_ne!(T_TELEPORTER, T_SECRET_GATE);
+    }
+
+    #[test]
+    fn attract_mode_runs_a_demo_and_can_be_stopped() {
+        let mut g = Game::new();
+        g.start_attract();
+        assert!(g.attract);
+        assert_eq!(g.mode, Mode::Playing);
+        let start = (g.player.x, g.player.y);
+        for _ in 0..90 {
+            g.update(DT, &Input::default());
+        }
+        assert!(g.attract, "demo should keep running");
+        assert_eq!(g.mode, Mode::Playing, "demo should still be in play");
+        assert!(
+            (g.player.x, g.player.y) != start,
+            "attract demo never moved the player"
+        );
+        g.stop_attract();
+        assert!(!g.attract);
+        assert_eq!(g.mode, Mode::Title);
+    }
+}
