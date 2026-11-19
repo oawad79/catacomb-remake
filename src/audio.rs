@@ -1,4 +1,5 @@
-//! PC-speaker sound effects decoded from the original `SOUNDS.CAT`.
+//! PC-speaker sound effects decoded from the original `SOUNDS.CAT` into
+//! `assets/audio/sounds.json`.
 //!
 //! The original plays a stream of 16-bit PIT divisors through the PC speaker.
 //! Each word is held for one "sample" period (the header records how many
@@ -54,42 +55,53 @@ struct Sound {
     data: Vec<u16>,
 }
 
-/// All 18 effects from `SOUNDS.CAT`.
+/// All 18 effects from `assets/audio/sounds.json`.
 pub struct SoundBank {
     sounds: Vec<Sound>,
 }
 
 impl SoundBank {
-    pub fn from_bytes(bytes: &[u8]) -> Option<SoundBank> {
-        if bytes.len() < 0x10 || &bytes[0..4] != b"SPK\0" {
+    /// Load the decoded `assets/audio/sounds.json` asset produced by
+    /// `tools/export_sounds.py`. The JSON holds the same priorities, sample
+    /// periods and PIT divisor streams as the original SPK container.
+    pub fn from_json(bytes: &[u8]) -> Option<SoundBank> {
+        let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if json.get("version")?.as_u64()? != 1
+            || json.get("count")?.as_u64()? != SOUND_COUNT as u64
+            || json.get("title")?.as_str()? != "SOUNDS"
+        {
             return None;
         }
-        let mut starts = Vec::with_capacity(SOUND_COUNT);
-        for i in 0..SOUND_COUNT {
-            let rec = 0x10 + i * 16;
-            if rec + 4 > bytes.len() {
-                return None;
-            }
-            starts.push(u16::from_le_bytes([bytes[rec], bytes[rec + 1]]) as usize);
+        let records = json.get("sounds")?.as_array()?;
+        if records.len() != SOUND_COUNT {
+            return None;
         }
 
         let mut sounds = Vec::with_capacity(SOUND_COUNT);
-        for i in 0..SOUND_COUNT {
-            let rec = 0x10 + i * 16;
-            let priority = bytes[rec + 2];
-            let samples = bytes[rec + 3].max(1) as f32;
-            let start = starts[i];
-            let end = starts.get(i + 1).copied().unwrap_or(bytes.len());
-            if start >= end || end > bytes.len() || end - start < 2 {
+        for (i, record) in records.iter().enumerate() {
+            if record.get("id")?.as_u64()? != i as u64 {
                 return None;
             }
-            let data = bytes[start..end]
-                .chunks_exact(2)
-                .map(|w| u16::from_le_bytes([w[0], w[1]]))
-                .collect();
+            let priority = record
+                .get("priority")?
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())?;
+            let samples = record
+                .get("samples")?
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())?
+                .max(1);
+            let values = record.get("data")?.as_array()?;
+            if values.is_empty() {
+                return None;
+            }
+            let mut data = Vec::with_capacity(values.len());
+            for value in values {
+                data.push(value.as_u64().and_then(|n| u16::try_from(n).ok())?);
+            }
             sounds.push(Sound {
                 priority,
-                tick_hz: TICK_HZ * samples,
+                tick_hz: TICK_HZ * samples as f32,
                 data,
             });
         }
@@ -183,7 +195,9 @@ impl Audio {
         if std::env::var_os("CATACOMB_MUTE").is_some() {
             return None;
         }
-        let bank = Arc::new(SoundBank::from_bytes(include_bytes!("../SOUNDS.CAT"))?);
+        let bank = Arc::new(SoundBank::from_json(include_bytes!(
+            "../assets/audio/sounds.json"
+        ))?);
         let host = cpal::default_host();
         let device = match host.default_output_device() {
             Some(device) => device,
@@ -280,7 +294,8 @@ mod tests {
     use super::*;
 
     fn bank() -> SoundBank {
-        SoundBank::from_bytes(include_bytes!("../SOUNDS.CAT")).expect("SOUNDS.CAT parses")
+        SoundBank::from_json(include_bytes!("../assets/audio/sounds.json"))
+            .expect("sounds.json parses")
     }
 
     #[test]

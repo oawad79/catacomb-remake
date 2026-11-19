@@ -66,10 +66,9 @@ pub const CELL_ITEM: u32 = 32;
 pub const CELL_PLAYER: u32 = 80;
 /// Player small shot, one cell per (direction, stage): N/E/S/W x 2 stages.
 pub const CELL_SHOT: u32 = 96;
-/// Player big shot (charged shot / bolt), same 4x2 layout.
+/// Player big shot (charged shot / bolt), same 4x2 layout. Monster missiles
+/// reuse both shot ranges so every projectile has the same fireball look.
 pub const CELL_SUPER_SHOT: u32 = 104;
-/// Monsters' rock shot.
-pub const CELL_ENEMY_SHOT: u32 = 74;
 pub const CELL_SPARK: u32 = 75;
 pub const CELL_BLOOD: u32 = 76;
 pub const CELL_BOOM: u32 = 77;
@@ -632,13 +631,6 @@ fn draw_player_shot(big: bool, dir: u32, stage: u32) -> Canvas {
     c
 }
 
-fn draw_enemy_shot() -> Canvas {
-    let mut c = Canvas::new(CELL, CELL);
-    c.disc(8, 8, 2, LRED);
-    c.set(8, 8, YELLOW);
-    c
-}
-
 pub struct Atlas {
     pub texture: Vec<u8>,
 }
@@ -704,8 +696,6 @@ pub fn build_atlas() -> Atlas {
             );
         }
     }
-    put(CELL_ENEMY_SHOT, &draw_enemy_shot());
-
     let mut spark = Canvas::new(CELL, CELL);
     for i in 0..8 {
         let a = i as f32 * std::f32::consts::TAU / 8.0;
@@ -877,7 +867,6 @@ mod tests {
             CELL_BLACK,
             CELL_SHOT,
             CELL_SUPER_SHOT,
-            CELL_ENEMY_SHOT,
             CELL_SPARK,
             CELL_BLOOD,
             CELL_BOOM,
@@ -928,7 +917,6 @@ mod tests {
                 CELL_WALL + 15,
                 CELL_ITEM + 3,
                 CELL_PLAYER + 15,
-                CELL_ENEMY_SHOT,
                 CELL_LETTER,
                 CELL_CRACK + 9,
             ] {

@@ -487,15 +487,16 @@ fn draw_world(game: &Game, b: &mut Batch) {
             }
             EntityRef::Shot(i) => {
                 let s = &game.shots[i];
-                // The original's `shot` is one 8x8 char and `bigshot` is 2x2,
-                // drawn at the object's char coordinates. At our 2x scale
-                // that is a 16px and a 32px quad, centred on (s.x, s.y).
-                let (cell, size) = if s.hostile {
-                    (CELL_ENEMY_SHOT, 9.0)
-                } else if s.big {
-                    (CELL_SUPER_SHOT + s.dir * 2 + (s.stage & 1), 32.0)
+                // Every missile uses the original EGA fireballs: `shot` is one
+                // 8x8 char and `bigshot` is 2x2. At our 2x scale that is a 16px
+                // and a 32px quad, centred on (s.x, s.y). Monster projectiles
+                // share the player's sprite, facing and two-frame animation;
+                // only collision ownership differs.
+                let frame = s.dir * 2 + (s.stage & 1);
+                let (cell, size) = if s.big {
+                    (CELL_SUPER_SHOT + frame, 32.0)
                 } else {
-                    (CELL_SHOT + s.dir * 2 + (s.stage & 1), 16.0)
+                    (CELL_SHOT + frame, 16.0)
                 };
                 b.cell(
                     s.x * 16.0 - size * 0.5 + ox,

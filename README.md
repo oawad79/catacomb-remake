@@ -8,8 +8,8 @@ dungeon campaign built from larger Watabou layouts.
 
 This is the original top-down Catacomb, not first-person Catacomb 3-D: the
 arrows walk the player directly through 64x64 source mazes embedded in a
-256x256 runtime map, and the original `SOUNDS.CAT` PC-speaker effects play
-through the default audio device.
+256x256 runtime map, and the original PC-speaker effects from
+`assets/audio/sounds.json` play through the default audio device.
 
 ## Build and run
 
@@ -123,7 +123,8 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 - The player's missiles are the original EGA fireballs too: the 8x8 `shot`
   (tiles 154..161) and 2x2 `bigshot` (tiles 448..479), each with four facings
   and two animation frames. Small shots alternate between the wizard's two
-  sides on every shot, just like `playshoot()`'s `side ^= 1`.
+  sides on every shot, just like `playshoot()`'s `side ^= 1`. Monster missiles
+  reuse the same fireball sprites, facings and two-frame animation.
 - The eight monster types are drawn from the original EGA tiles too: goblin
   (tiles 320..383), skeleton (384..447), ogre (512..655), gargoyle (683..938),
   dragon (987..1386), plus the two guns (504..507 and 508..511). These are the
@@ -149,9 +150,9 @@ the game plays a scripted demo; any input cancels it and returns to the title.
   and touch damage hit any part of the wizard, not just his centre tile. The
   narrow wall-collider is kept separate so the original's one-tile gaps and
   doors remain passable.
-- The 18 original `SOUNDS.CAT` PC-speaker effects, decoded from the SPK table
-  and synthesised as square waves with the same priorities and timing. Set
-  `CATACOMB_MUTE=1` to silence them.
+- The 18 original PC-speaker effects, exported from `SOUNDS.CAT` into
+  `assets/audio/sounds.json` and synthesised as square waves with the same
+  priorities and timing. Set `CATACOMB_MUTE=1` to silence them.
 
 ## Project layout
 
@@ -159,7 +160,7 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 | --- | --- |
 | `src/level.rs` | Original JSON grid loader, Watabou scaling/rasterisation, tile predicates, goal/monster parsing |
 | `src/game.rs` | Simulation: movement, monsters, shots, spells, progression |
-| `src/audio.rs` | `SOUNDS.CAT` decoder and PC-speaker mixer (`cpal`) |
+| `src/audio.rs` | `sounds.json` loader and PC-speaker mixer (`cpal`) |
 | `src/render.rs` | Virtual-resolution quad builder and all screen drawing |
 | `src/art.rs` | Procedural EGA tiles, sprites and font atlas |
 | `src/player_art.rs` | Original player sprite frames lifted from `CATACOMB.EXE` |
@@ -169,7 +170,9 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 | `src/main.rs` | winit event loop, key mapping, attract-mode timer |
 | `tools/fetch_watabou_dungeons.mjs` | Playwright build-time fetcher/deduplicator for Watabou JSON exports |
 | `tools/export_original_levels.py` | Converts the shareware `LEVEL*.CAT` files into decoded level JSON |
+| `tools/export_sounds.py` | Converts the original `SOUNDS.CAT` SPK table into decoded sound JSON |
 | `assets/original/` | Ten `levelN.json` grids with the original 64x64 tile ids |
+| `assets/audio/` | `sounds.json` with the 18 decoded PC-speaker effects |
 | `assets/watabou/` | 500+ unique `dungeon_<seed>.json` files plus a geometry-hash manifest |
 | `build.rs` | Embeds both JSON asset sets into the binary at compile time |
 | `tools/` | Python analysis helpers for the original level data |
