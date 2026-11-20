@@ -118,6 +118,12 @@ impl State {
         {
             game.watabou = true;
         }
+        // Optional scripted paint override, matching the config screen toggle.
+        if let Ok(theme) = std::env::var("CATACOMB_THEME") {
+            if theme.eq_ignore_ascii_case("forest") {
+                game.set_theme(game::PaintTheme::Forest);
+            }
+        }
         let autoplay = std::env::var("CATACOMB_AUTOPLAY").ok();
         if let Some(v) = &autoplay {
             if let Ok(n) = v.parse::<usize>() {

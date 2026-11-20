@@ -49,6 +49,10 @@ const SEARCH_BIAS: f32 = 0.55;
 
 const SHOT_SPEED: f32 = 20.0;
 const BIG_SHOT_SPEED: f32 = 19.0;
+/// A charged `bigshot` carries this much monster-hit budget. A goblin or
+/// skeleton costs 1, an ogre/gargoyle/turbogre costs 2.5, so it kills five
+/// small enemies or two larger ones before disappearing.
+const BIG_SHOT_PIERCE: f32 = 5.0;
 const BOLT_INTERVAL: f32 = 0.08;
 
 // ---------------------------------------------------------------------------
@@ -114,6 +118,7 @@ impl Input {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Title,
+    Config,
     Playing,
     LevelComplete,
     Dead,
@@ -126,7 +131,22 @@ pub enum Mode {
 pub enum TitleRow {
     Mode,
     Level,
+    Config,
     Start,
+}
+
+/// Selectable rows on the configuration screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfigRow {
+    Paint,
+    Back,
+}
+
+/// Cosmetic level rendering theme. Gameplay collision and layouts are identical.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaintTheme {
+    Catacomb,
+    Forest,
 }
 
 pub struct Player {
@@ -300,6 +320,10 @@ pub struct Shot {
     /// Big shots are 2x2, pierce monsters and keep going after smashing a
     /// cracked wall. The original calls these `bigshot`.
     pub big: bool,
+    /// Remaining monster-hit budget for a big shot. A small monster costs 1,
+    /// a larger one 2.5, so a fresh shot kills five small monsters or two
+    /// larger ones before vanishing.
+    pub pierce: f32,
     /// Animation stage. The original's `walk()` flips `obj.stage ^= 1` on
     /// every step, so a missile alternates its two sprite frames as it flies.
     pub stage: u32,
@@ -345,6 +369,10 @@ pub struct Game {
     pub title_choice: usize,
     /// Index into [`Game::title_rows`] currently selected on the title screen.
     pub title_focus: usize,
+    /// Row currently selected on the configuration screen.
+    pub config_focus: ConfigRow,
+    /// Cosmetic wall/floor paint selected in the configuration screen.
+    pub theme: PaintTheme,
     /// Title picker source: `false` uses the bundled original level JSON
     /// assets, `true` uses the bundled Watabou dungeon pool.
     pub watabou: bool,
@@ -397,6 +425,21 @@ fn rand_unit() -> f32 {
         s.set(x);
         (x & 0xFFFF) as f32 / 65535.0
     })
+}
+
+/// Monster-hit cost for a charged big shot. Dragons are handled separately by
+/// the 50% kill roll; stationary guns count as larger enemies.
+fn big_shot_cost(kind: u8) -> f32 {
+    match kind {
+        0 | 1 => 1.0,
+        2 | 3 | 5 | 6 | 7 => 2.5,
+        _ => 1.0,
+    }
+}
+
+/// Pure helper so the dragon kill chance can be tested exactly.
+fn big_shot_kills_dragon(roll: f32) -> bool {
+    roll < 0.5
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +731,8 @@ impl Game {
             shake: 0.0,
             title_choice: 0,
             title_focus: 0,
+            config_focus: ConfigRow::Paint,
+            theme: PaintTheme::Catacomb,
             watabou: false,
             total_time: 0.0,
             next_level: None,
@@ -764,6 +809,7 @@ impl Game {
         self.splash = false;
         self.attract = false;
         self.mode = Mode::Title;
+        self.config_focus = ConfigRow::Paint;
         self.score = 0;
         self.kills = 0;
         self.total_time = 0.0;
@@ -784,7 +830,12 @@ impl Game {
         self.sounds.push(sound);
     }
 
-    const TITLE_ROWS: &'static [TitleRow] = &[TitleRow::Mode, TitleRow::Level, TitleRow::Start];
+    const TITLE_ROWS: &'static [TitleRow] = &[
+        TitleRow::Mode,
+        TitleRow::Level,
+        TitleRow::Config,
+        TitleRow::Start,
+    ];
 
     /// Number of selectable levels for the active mode. ORIGINAL is limited to
     /// the ten shipped `.CAT` files; WATABOU exposes the whole fetched pool.
@@ -834,7 +885,47 @@ impl Game {
                     .rem_euclid(self.level_count().max(1) as i32)
                     as usize;
             }
-            TitleRow::Start => {}
+            TitleRow::Config | TitleRow::Start => {}
+        }
+    }
+
+    /// Open the configuration screen from the title menu.
+    pub fn open_config(&mut self) {
+        self.config_focus = ConfigRow::Paint;
+        self.mode = Mode::Config;
+    }
+
+    /// Leave configuration and return to the title menu.
+    pub fn close_config(&mut self) {
+        self.mode = Mode::Title;
+    }
+
+    pub fn set_theme(&mut self, theme: PaintTheme) {
+        self.theme = theme;
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme = match self.theme {
+            PaintTheme::Catacomb => PaintTheme::Forest,
+            PaintTheme::Forest => PaintTheme::Catacomb,
+        };
+    }
+
+    fn move_config_focus(&mut self, delta: i32) {
+        self.config_focus = match self.config_focus {
+            ConfigRow::Paint if delta > 0 => ConfigRow::Back,
+            ConfigRow::Back if delta < 0 => ConfigRow::Paint,
+            // Up/down on a single row wraps; the two rows stay adjacent.
+            other => other,
+        };
+    }
+
+    /// Left/right on the paint row toggles the theme; on BACK it returns.
+    fn adjust_config_focus(&mut self, delta: i32) {
+        let _ = delta;
+        match self.config_focus {
+            ConfigRow::Paint => self.toggle_theme(),
+            ConfigRow::Back => self.close_config(),
         }
     }
 
@@ -971,13 +1062,13 @@ impl Game {
             input
         };
 
-        // On the main menu Esc goes back to the splash. During a run it asks
-        // whether to abandon the current game and return here.
+        // Configuration returns to the menu, the main menu returns to the
+        // splash, and a run asks whether to abandon it.
         if input.escape_pressed && !self.attract {
-            if self.mode == Mode::Title {
-                self.splash = true;
-            } else {
-                self.confirm_quit = true;
+            match self.mode {
+                Mode::Config => self.close_config(),
+                Mode::Title => self.splash = true,
+                _ => self.confirm_quit = true,
             }
             return;
         }
@@ -1011,8 +1102,29 @@ impl Game {
                     self.adjust_title_focus(input.menu_delta);
                 }
                 if input.fire_pressed || input.start_pressed {
-                    let lv = self.title_choice;
-                    self.start_new_game(lv);
+                    if self.title_focus_row() == TitleRow::Config {
+                        self.open_config();
+                    } else {
+                        let lv = self.title_choice;
+                        self.start_new_game(lv);
+                    }
+                }
+            }
+            Mode::Config => {
+                if input.menu_up {
+                    self.move_config_focus(-1);
+                }
+                if input.menu_down {
+                    self.move_config_focus(1);
+                }
+                if input.menu_delta != 0 || input.menu_toggle {
+                    self.adjust_config_focus(input.menu_delta);
+                }
+                if input.fire_pressed || input.start_pressed {
+                    match self.config_focus {
+                        ConfigRow::Paint => self.toggle_theme(),
+                        ConfigRow::Back => self.close_config(),
+                    }
                 }
             }
             Mode::Playing => {
@@ -1296,6 +1408,7 @@ impl Game {
             life: 1.8,
             hostile: false,
             big: false,
+            pierce: 0.0,
             stage: 0,
             dir,
         });
@@ -1317,6 +1430,7 @@ impl Game {
             life: 1.8,
             hostile: false,
             big: true,
+            pierce: BIG_SHOT_PIERCE,
             stage: 0,
             dir,
         });
@@ -1371,6 +1485,7 @@ impl Game {
                     life: 2.0,
                     hostile: false,
                     big: true,
+                    pierce: BIG_SHOT_PIERCE,
                     stage: 0,
                     dir,
                 });
@@ -1670,6 +1785,7 @@ impl Game {
                 life: 2.4,
                 hostile: true,
                 big,
+                pierce: 0.0,
                 stage: 0,
                 dir: dir_from_vec(vx, vy),
             });
@@ -1816,9 +1932,29 @@ impl Game {
                             let dy = s.y - m.y;
                             let r = m.hit_radius + if s.big { 0.45 } else { 0.12 };
                             if dx * dx + dy * dy < r * r {
-                                m.hp -= s.damage;
+                                // A charged shot kills ordinary monsters it
+                                // connects with outright. Only a dragon gets
+                                // the original's 50% instant-kill roll; a
+                                // survivor merely takes one point and absorbs
+                                // the rest of the missile's momentum.
+                                let killed = if s.big {
+                                    if m.kind == 4 {
+                                        if big_shot_kills_dragon(rand_unit()) {
+                                            m.hp = 0;
+                                            true
+                                        } else {
+                                            m.hp -= s.damage;
+                                            false
+                                        }
+                                    } else {
+                                        m.hp = 0;
+                                        true
+                                    }
+                                } else {
+                                    m.hp -= s.damage;
+                                    m.hp <= 0
+                                };
                                 m.hurt = 0.35;
-                                let killed = m.hp <= 0;
                                 sounds.push(if killed { Sfx::KillMon } else { Sfx::TagMon });
                                 new_effects.push(Effect {
                                     x: s.x,
@@ -1833,14 +1969,24 @@ impl Game {
                                     max_life: if killed { 0.5 } else { 0.18 },
                                     size: if killed { 0.9 } else { 0.4 },
                                 });
+                                if s.big {
+                                    s.pierce -= if m.kind == 4 {
+                                        // A dragon ends the shot either way.
+                                        s.pierce
+                                    } else {
+                                        big_shot_cost(m.kind)
+                                    };
+                                    if s.pierce <= 0.0 {
+                                        s.life = 0.0;
+                                    }
+                                } else {
+                                    s.life = 0.0;
+                                }
                                 hit = true;
                                 break;
                             }
                         }
                         if hit {
-                            if !s.big {
-                                s.life = 0.0;
-                            }
                             break;
                         }
                     }
@@ -2410,7 +2556,7 @@ mod tests {
     fn title_focus_navigates_rows_and_changes_the_selected_value() {
         let mut g = Game::new();
         assert_eq!(g.title_focus_row(), TitleRow::Mode);
-        assert_eq!(g.title_rows().len(), 3);
+        assert_eq!(g.title_rows().len(), 4);
 
         step(
             &mut g,
@@ -2442,7 +2588,7 @@ mod tests {
 
         step(
             &mut g,
-            2,
+            3,
             &Input {
                 menu_down: true,
                 ..Default::default()
@@ -2463,7 +2609,7 @@ mod tests {
             },
         );
         assert!(g.watabou);
-        assert_eq!(g.title_rows().len(), 3, "seed and size rows were removed");
+        assert_eq!(g.title_rows().len(), 4, "seed and size rows were removed");
 
         step(
             &mut g,
@@ -2486,14 +2632,92 @@ mod tests {
     }
 
     #[test]
+    fn config_screen_toggles_paint_without_changing_the_level() {
+        let mut g = Game::new();
+        step(
+            &mut g,
+            2,
+            &Input {
+                menu_down: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_focus_row(), TitleRow::Config);
+        step(
+            &mut g,
+            1,
+            &Input {
+                fire_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Config);
+        assert_eq!(g.config_focus, ConfigRow::Paint);
+        assert_eq!(g.theme, PaintTheme::Catacomb);
+
+        let before = g.level.tiles.clone();
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.theme, PaintTheme::Forest);
+        assert_eq!(g.level.tiles, before, "paint must only affect rendering");
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_down: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.config_focus, ConfigRow::Back);
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn config_screen_escape_returns_to_title() {
+        let mut g = Game::new();
+        g.open_config();
+        assert_eq!(g.mode, Mode::Config);
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Title);
+        assert!(!g.confirm_quit);
+    }
+
+    #[test]
     fn watabou_mode_has_no_seed_or_size_controls() {
         let mut g = Game::new();
         g.watabou = true;
         assert_eq!(
             g.title_rows(),
-            &[TitleRow::Mode, TitleRow::Level, TitleRow::Start]
+            &[
+                TitleRow::Mode,
+                TitleRow::Level,
+                TitleRow::Config,
+                TitleRow::Start
+            ]
         );
-        assert_eq!(g.title_rows().len(), 3);
+        assert_eq!(g.title_rows().len(), 4);
     }
 
     #[test]
@@ -2742,6 +2966,66 @@ mod tests {
         );
         assert_eq!(g.kills, 1);
         assert!(g.score >= 50, "score was not awarded: {}", g.score);
+    }
+
+    #[test]
+    fn big_shot_kills_five_small_monsters_then_disappears() {
+        let mut g = Game::new();
+        g.start_new_game(0);
+        open_arena(&mut g);
+        g.player.angle = std::f32::consts::PI; // face west, with room for seven monsters
+        for i in 0..7 {
+            let mut m = Monster::new(0, g.player.x - 3.0 - i as f32 * 3.0, g.player.y);
+            m.speed = 0.0;
+            g.monsters.push(m);
+        }
+        g.spawn_player_bigshot();
+        step(&mut g, 120, &Input::default());
+        assert_eq!(g.kills, 5, "a big shot carries five small-monster kills");
+        assert!(g.shots.is_empty(), "the shot must vanish after its budget");
+    }
+
+    #[test]
+    fn big_shot_kills_only_two_larger_monsters() {
+        let mut g = Game::new();
+        g.start_new_game(0);
+        open_arena(&mut g);
+        g.player.angle = std::f32::consts::PI; // face west, with room for four ogres
+        for i in 0..4 {
+            let mut m = Monster::new(2, g.player.x - 4.0 - i as f32 * 5.0, g.player.y);
+            m.speed = 0.0;
+            g.monsters.push(m);
+        }
+        g.spawn_player_bigshot();
+        step(&mut g, 120, &Input::default());
+        assert_eq!(g.kills, 2, "a big shot carries two larger-monster kills");
+        assert!(g.shots.is_empty());
+    }
+
+    #[test]
+    fn dragon_has_a_fifty_percent_big_shot_kill_roll() {
+        assert!(big_shot_kills_dragon(0.0));
+        assert!(big_shot_kills_dragon(0.499));
+        assert!(!big_shot_kills_dragon(0.5));
+        assert!(!big_shot_kills_dragon(0.99));
+
+        // Regardless of the roll, a dragon absorbs the whole shot.
+        for _ in 0..20 {
+            let mut g = Game::new();
+            g.start_new_game(0);
+            open_arena(&mut g);
+            g.player.angle = std::f32::consts::PI; // face west, toward the dragon
+            let mut dragon = Monster::new(4, g.player.x - 5.0, g.player.y);
+            dragon.speed = 0.0;
+            g.monsters.push(dragon);
+            g.spawn_player_bigshot();
+            step(&mut g, 90, &Input::default());
+            assert!(g.kills <= 1, "only one dragon can be killed");
+            assert!(
+                g.shots.iter().all(|s| s.hostile),
+                "a dragon always ends the player's big shot"
+            );
+        }
     }
 
     #[test]

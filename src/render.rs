@@ -3,7 +3,9 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::art::*;
-use crate::game::{BODY_MAX, EffectKind, Game, Mode, TitleRow, VIRTUAL_H, VIRTUAL_W};
+use crate::game::{
+    BODY_MAX, ConfigRow, EffectKind, Game, Mode, PaintTheme, TitleRow, VIRTUAL_H, VIRTUAL_W,
+};
 use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
 
 #[repr(C)]
@@ -167,6 +169,10 @@ pub fn build(game: &Game, b: &mut Batch) {
 
     match game.mode {
         Mode::Title => draw_title(game, b),
+        Mode::Config => {
+            draw_config(game, b);
+            return;
+        }
         _ => draw_world(game, b),
     }
 
@@ -352,6 +358,7 @@ fn draw_world(game: &Game, b: &mut Batch) {
     };
     let ox = -game.cam.0 + shake_x;
     let oy = -game.cam.1 + shake_y;
+    let theme = game.theme;
 
     let x0 = (game.cam.0 / 16.0).floor() as i32 - 1;
     let y0 = (game.cam.1 / 16.0).floor() as i32 - 1;
@@ -375,7 +382,11 @@ fn draw_world(game: &Game, b: &mut Batch) {
             let variant = (Canvas::hash(tx, ty, 0x51ed) >> 4) & 3;
             let dist = ((tx as f32 + 0.5 - px).powi(2) + (ty as f32 + 0.5 - py).powi(2)).sqrt();
             let light = (1.02 - dist * 0.012).clamp(0.80, 1.0);
-            b.cell(sx, sy, 16.0, 16.0, CELL_FLOOR + variant, shade(light));
+            let floor_cell = match theme {
+                PaintTheme::Catacomb => CELL_FLOOR + variant,
+                PaintTheme::Forest => CELL_FOREST_FLOOR + variant,
+            };
+            b.cell(sx, sy, 16.0, 16.0, floor_cell, shade(light));
 
             if let Some(kind) = Level::item_kind(t) {
                 b.cell(
@@ -404,7 +415,8 @@ fn draw_world(game: &Game, b: &mut Batch) {
             let sy = ty as f32 * 16.0 + oy;
             let dist = ((tx as f32 + 0.5 - px).powi(2) + (ty as f32 + 0.5 - py).powi(2)).sqrt();
             let light = (1.04 - dist * 0.010).clamp(0.88, 1.0);
-            let cell = wall_cell(t);
+            let variant = (Canvas::hash(tx, ty, 0x9a11) >> 5) & 3;
+            let cell = wall_cell(t, theme, variant);
             // Drop shadow toward the viewer for a hint of height.
             b.cell(
                 sx,
@@ -567,16 +579,25 @@ enum EntityRef {
     Effect(usize),
 }
 
-fn wall_cell(t: u8) -> u32 {
+fn wall_cell(t: u8, theme: PaintTheme, variant: u32) -> u32 {
     if t < 0x80 {
-        // Engraved letter.
+        // Engraved letter. Forest letters are carved into tree trunks.
         if (b'a'..=b'z').contains(&t) {
-            return CELL_LETTER + (t - b'a') as u32;
+            return match theme {
+                PaintTheme::Catacomb => CELL_LETTER + (t - b'a') as u32,
+                PaintTheme::Forest => CELL_FOREST_LETTER + (t - b'a') as u32,
+            };
         }
-        return CELL_WALL;
+        return match theme {
+            PaintTheme::Catacomb => CELL_WALL,
+            PaintTheme::Forest => CELL_FOREST_WALL + variant,
+        };
     }
     if Level::is_breakable(t) {
-        return CELL_CRACK + (t - T_CRACKED_FIRST) as u32;
+        return match theme {
+            PaintTheme::Catacomb => CELL_CRACK + (t - T_CRACKED_FIRST) as u32,
+            PaintTheme::Forest => CELL_FOREST_CRACK + ((t - T_CRACKED_FIRST) as u32 + variant) % 10,
+        };
     }
     if t == T_DOOR_V {
         return CELL_DOOR_V;
@@ -585,9 +606,15 @@ fn wall_cell(t: u8) -> u32 {
         return CELL_DOOR_H;
     }
     if (T_WALL_FIRST..=T_WALL_LAST).contains(&t) {
-        return CELL_WALL + (t - T_WALL_FIRST) as u32;
+        return match theme {
+            PaintTheme::Catacomb => CELL_WALL + (t - T_WALL_FIRST) as u32,
+            PaintTheme::Forest => CELL_FOREST_WALL + ((t - T_WALL_FIRST) as u32 * 2 + variant) % 16,
+        };
     }
-    CELL_WALL + 5
+    match theme {
+        PaintTheme::Catacomb => CELL_WALL + 5,
+        PaintTheme::Forest => CELL_FOREST_WALL + 5 + variant,
+    }
 }
 
 fn draw_hud(game: &Game, b: &mut Batch) {
@@ -705,38 +732,7 @@ fn meter(b: &mut Batch, x: f32, y: f32, w: f32, frac: f32, color: [f32; 4]) {
 /// same EGA stone and extracted sprites as the game so it reads as part of the
 /// original, not as a separate launcher window.
 fn draw_splash(game: &Game, b: &mut Batch) {
-    b.cell(
-        0.0,
-        0.0,
-        VIRTUAL_W,
-        VIRTUAL_H,
-        CELL_BLACK,
-        [0.01, 0.01, 0.03, 1.0],
-    );
-    for ty in 0..(VIRTUAL_H / 16.0) as i32 {
-        for tx in 0..(VIRTUAL_W / 16.0) as i32 {
-            let v = ((tx * 3 + ty * 5) % 7) as u32;
-            let d =
-                (((tx as f32 - 20.0).powi(2) + (ty as f32 - 10.0).powi(2)).sqrt() * 0.02).min(0.5);
-            let l = ((1.0 - d) * 0.8).clamp(0.2, 0.72);
-            b.cell(
-                tx as f32 * 16.0,
-                ty as f32 * 16.0,
-                16.0,
-                16.0,
-                CELL_WALL + v,
-                [l, l, l * 1.04, 1.0],
-            );
-        }
-    }
-    b.cell(
-        0.0,
-        0.0,
-        VIRTUAL_W,
-        VIRTUAL_H,
-        CELL_BLACK,
-        [0.0, 0.0, 0.0, 0.55],
-    );
+    draw_menu_backdrop(game, b, 0.55, true);
 
     // Carved double border around the whole splash.
     panel(b, 18.0, 16.0, VIRTUAL_W - 36.0, VIRTUAL_H - 32.0);
@@ -827,7 +823,9 @@ fn draw_splash(game: &Game, b: &mut Batch) {
     );
 }
 
-fn draw_title(game: &Game, b: &mut Batch) {
+/// Shared menu backdrop. The selected paint theme changes the scenery behind
+/// the menus too, so switching it is visible before starting a level.
+fn draw_menu_backdrop(game: &Game, b: &mut Batch, darken: f32, splash_pattern: bool) {
     b.cell(
         0.0,
         0.0,
@@ -836,23 +834,33 @@ fn draw_title(game: &Game, b: &mut Batch) {
         CELL_BLACK,
         [0.02, 0.02, 0.04, 1.0],
     );
-
-    // Keep a hint of the stone backdrop, but push it well behind the menu so
-    // the text is the first thing the player sees.
     for ty in 0..(VIRTUAL_H / 16.0) as i32 {
         for tx in 0..(VIRTUAL_W / 16.0) as i32 {
-            let v = ((tx + ty) % 7) as u32;
-            let d =
-                (((tx as f32 - 20.0).powi(2) + (ty as f32 - 11.0).powi(2)).sqrt() * 0.02).min(0.55);
-            let l = ((1.0 - d) * 0.72).clamp(0.18, 0.66);
-            b.cell(
-                tx as f32 * 16.0,
-                ty as f32 * 16.0,
-                16.0,
-                16.0,
-                CELL_WALL + v,
-                [l, l, l * 1.05, 1.0],
-            );
+            let center_y = if splash_pattern { 10.0 } else { 11.0 };
+            let max_d = if splash_pattern { 0.5 } else { 0.55 };
+            let d = (((tx as f32 - 20.0).powi(2) + (ty as f32 - center_y).powi(2)).sqrt() * 0.02)
+                .min(max_d);
+            let l = if splash_pattern {
+                ((1.0 - d) * 0.8).clamp(0.2, 0.72)
+            } else {
+                ((1.0 - d) * 0.72).clamp(0.18, 0.66)
+            };
+            let (cell, color) = match game.theme {
+                PaintTheme::Catacomb => {
+                    let variant = if splash_pattern {
+                        (tx * 3 + ty * 5) % 7
+                    } else {
+                        (tx + ty) % 7
+                    } as u32;
+                    let blue = if splash_pattern { l * 1.04 } else { l * 1.05 };
+                    (CELL_WALL + variant, [l, l, blue, 1.0])
+                }
+                PaintTheme::Forest => (
+                    CELL_FOREST_WALL + ((tx * 3 + ty * 5) % 16) as u32,
+                    [l * 0.55, l * 0.82, l * 0.52, 1.0],
+                ),
+            };
+            b.cell(tx as f32 * 16.0, ty as f32 * 16.0, 16.0, 16.0, cell, color);
         }
     }
     b.cell(
@@ -861,8 +869,12 @@ fn draw_title(game: &Game, b: &mut Batch) {
         VIRTUAL_W,
         VIRTUAL_H,
         CELL_BLACK,
-        [0.0, 0.0, 0.0, 0.38],
+        [0.0, 0.0, 0.0, darken],
     );
+}
+
+fn draw_title(game: &Game, b: &mut Batch) {
+    draw_menu_backdrop(game, b, 0.38, false);
 
     // One compact, consistently aligned menu panel.
     let px = 90.0;
@@ -922,6 +934,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
         let label = match row {
             TitleRow::Mode => "MODE",
             TitleRow::Level => "LEVEL",
+            TitleRow::Config => "CONFIG",
             TitleRow::Start => "START",
         };
         let label_color = if focused { WHITE_F } else { LGRAY_F };
@@ -936,6 +949,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
                 let digits = if game.level_count() > 99 { 3 } else { 2 };
                 format!("<  {:0width$}  >", game.title_choice + 1, width = digits)
             }
+            TitleRow::Config => "PAINT / LEVEL ART".to_string(),
             TitleRow::Start => "PRESS FIRE / ENTER".to_string(),
         };
         let value_color = if focused {
@@ -993,4 +1007,77 @@ fn draw_title(game: &Game, b: &mut Batch) {
         "ORIGINAL LEVELS - 1989 SOFTSOURCE / PC ARCADE"
     };
     b.text_center(VIRTUAL_W * 0.5, 386.0, 1.0, footer, [0.42, 0.45, 0.5, 1.0]);
+}
+
+/// Configuration screen. Paint is purely visual; the level grid, collision,
+/// spawning and every other gameplay rule stay exactly the same.
+fn draw_config(game: &Game, b: &mut Batch) {
+    draw_menu_backdrop(game, b, 0.42, false);
+
+    let px = 130.0;
+    let py = 126.0;
+    let pw = VIRTUAL_W - 260.0;
+    let ph = 148.0;
+    panel(b, px, py, pw, ph);
+    b.cell(
+        px + 3.0,
+        py + 3.0,
+        pw - 6.0,
+        ph - 6.0,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 0.48],
+    );
+
+    b.text_center_shadow(VIRTUAL_W * 0.5, py + 10.0, 2.4, "CONFIGURATION", YELLOW_F);
+    b.cell(
+        px + 24.0,
+        py + 42.0,
+        pw - 48.0,
+        1.0,
+        CELL_WHITE,
+        [0.42, 0.38, 0.30, 1.0],
+    );
+
+    let rows = [ConfigRow::Paint, ConfigRow::Back];
+    for (i, row) in rows.iter().enumerate() {
+        let y = py + 56.0 + i as f32 * 22.0;
+        let focused = *row == game.config_focus;
+        if focused {
+            b.cell(
+                px + 12.0,
+                y - 4.0,
+                pw - 24.0,
+                17.0,
+                CELL_WHITE,
+                [0.14, 0.17, 0.24, 0.95],
+            );
+            b.text(px + 20.0, y, 1.0, ">", YELLOW_F);
+        }
+        let label = match row {
+            ConfigRow::Paint => "PAINT",
+            ConfigRow::Back => "BACK",
+        };
+        let label_color = if focused { WHITE_F } else { LGRAY_F };
+        b.text(px + 38.0, y, 1.0, label, label_color);
+        let value = match row {
+            ConfigRow::Paint => {
+                let theme = match game.theme {
+                    PaintTheme::Catacomb => "CATACOMB",
+                    PaintTheme::Forest => "FOREST",
+                };
+                format!("<  {theme}  >")
+            }
+            ConfigRow::Back => "RETURN TO MENU".to_string(),
+        };
+        let value_color = if focused { CYAN_F } else { LGRAY_F };
+        b.text(px + 170.0, y, 1.0, &value, value_color);
+    }
+
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        py + ph - 16.0,
+        1.0,
+        "UP / DOWN SELECT     LEFT / RIGHT OR FIRE CHANGE     ESC BACK",
+        [0.64, 0.68, 0.76, 1.0],
+    );
 }

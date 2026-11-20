@@ -2144,6 +2144,8 @@ fn watabou_monster_kind(rng: &mut Rng, progress: f32, level_index: usize) -> u8 
             2
         } else if r < 85 {
             3
+        } else if r < 92 {
+            5
         } else {
             1
         }
@@ -2429,6 +2431,7 @@ mod tests {
         );
 
         let mut max_scale = 1;
+        let mut seen_kinds = std::collections::HashSet::new();
         for index in 0..count {
             // Rotate the campaign position so the pool-wide check exercises all
             // ten original monster counts, including the 64-creature finale.
@@ -2487,6 +2490,7 @@ mod tests {
                 + (goal.y - level.player_start.1).abs())
             .max(1) as f32;
             for m in &level.monsters {
+                seen_kinds.insert(m.kind);
                 let footprint = MonsterSpawn::size(m.kind);
                 let (mx, my) = (
                     m.x as f32 + footprint as f32 * 0.5,
@@ -2520,6 +2524,14 @@ mod tests {
             max_scale >= 2,
             "Watabou layouts should be enlarged on the bigger map, got {max_scale}"
         );
+        // Stationary guns stay exclusive to the original levels; every other
+        // original kind should show up somewhere in the pool.
+        for kind in 0..=5 {
+            assert!(
+                seen_kinds.contains(&kind),
+                "Watabou pool never spawned monster kind {kind}"
+            );
+        }
     }
 
     #[test]

@@ -46,6 +46,32 @@ pub const WHITE: Rgba = [255, 255, 255, 255];
 
 pub const TRANSPARENT: Rgba = [0, 0, 0, 0];
 
+/// 16x16 nearest-neighbour downsample of the supplied `spruce_1234_summer.png`
+/// sprite (trimmed to its opaque bounds first). This replaces the earlier
+/// procedural canopy so FOREST paint uses the actual pixel-art spruce.
+///
+/// Palette:
+/// `.` transparent, `s` soft shadow, `d` dark outline, `D` dark green,
+/// `1/2/3/4/5` progressively lighter greens, `h` grey-green highlight.
+const SPRUCE_ROWS: [&str; 16] = [
+    ".....h2.........",
+    "....5552........",
+    "....h544........",
+    "....5321d.......",
+    "....54442.......",
+    "...342244.......",
+    "...431211d......",
+    "..42331211......",
+    "...1233212......",
+    "..41212242d.....",
+    "..43423423......",
+    ".5215221313d....",
+    ".55525422213....",
+    ".3321522322ss...",
+    ".53dsh42sD21sss.",
+    ".....431ssssssss",
+];
+
 // ---------------------------------------------------------------------------
 // Atlas cell allocation
 // ---------------------------------------------------------------------------
@@ -79,6 +105,14 @@ pub const CELL_DOOR_V: u32 = 170;
 pub const CELL_DOOR_H: u32 = 171;
 pub const CELL_TELEPORT: u32 = 172;
 pub const CELL_SECRET: u32 = 173;
+/// Forest theme floor variants (4).
+pub const CELL_FOREST_FLOOR: u32 = 180;
+/// Forest theme solid tiles, drawn as dense trees (16 variants).
+pub const CELL_FOREST_WALL: u32 = 184;
+/// Forest theme destructible underbrush (10 variants).
+pub const CELL_FOREST_CRACK: u32 = 200;
+/// Engraved letters carved into forest trees, `a..z`.
+pub const CELL_FOREST_LETTER: u32 = 210;
 
 pub fn cell_uv(cell: u32) -> ([f32; 2], [f32; 2]) {
     let cx = cell % ATLAS_CELLS;
@@ -345,6 +379,189 @@ fn draw_floor(variant: u32) -> Canvas {
     c
 }
 
+/// Woodland floor: dark earth with moss, leaf litter and a few grass tufts.
+/// Like the stone floor, the four variants are purely cosmetic.
+fn draw_forest_floor(variant: u32) -> Canvas {
+    let mut c = Canvas::new(CELL, CELL);
+    let bases = [
+        [29, 58, 44, 255],
+        [38, 72, 52, 255],
+        [23, 50, 38, 255],
+        [43, 90, 64, 255],
+    ];
+    let base = bases[(variant as usize) % bases.len()];
+    c.fill(0, 0, 16, 16, base);
+    let dark = [
+        (base[0] as u32 * 2 / 3) as u8,
+        (base[1] as u32 * 2 / 3) as u8,
+        (base[2] as u32 * 2 / 3) as u8,
+        255,
+    ];
+    let light = [
+        (base[0] as u32 * 5 / 4).min(255) as u8,
+        (base[1] as u32 * 5 / 4).min(255) as u8,
+        (base[2] as u32 * 3 / 2).min(255) as u8,
+        255,
+    ];
+    let leaf = if variant & 1 == 0 {
+        [116, 92, 42, 255]
+    } else {
+        [138, 110, 48, 255]
+    };
+    c.dither(0, 0, 16, 16, dark, 19, variant * 11 + 1);
+    c.dither(0, 0, 16, 16, light, 9, variant * 11 + 2);
+    match variant % 4 {
+        0 => {
+            c.hline(2, 4, 4, leaf);
+            c.set(9, 11, leaf);
+            c.disc(13, 6, 1, leaf);
+        }
+        1 => {
+            c.line(3, 13, 4, 9, light);
+            c.line(5, 13, 6, 8, light);
+            c.set(11, 4, leaf);
+        }
+        2 => {
+            c.disc(5, 5, 1, leaf);
+            c.disc(12, 12, 1, leaf);
+            c.hline(7, 2, 3, light);
+        }
+        _ => {
+            c.line(2, 10, 3, 6, light);
+            c.line(12, 14, 11, 9, light);
+            c.set(8, 4, leaf);
+        }
+    }
+    c
+}
+
+/// Map one pixel of the supplied spruce sprite into an RGBA colour, with a
+/// small brightness shift so the sixteen wall ids stay visually distinct.
+fn spruce_pixel(ch: u8, variant: u32) -> Rgba {
+    const BASE: [Rgba; 10] = [
+        TRANSPARENT,          // .
+        [13, 20, 26, 77],     // s
+        [10, 21, 18, 255],    // d
+        [15, 32, 27, 255],    // D
+        [29, 58, 44, 255],    // 1
+        [43, 90, 64, 255],    // 2
+        [63, 128, 88, 255],   // 3
+        [98, 168, 119, 255],  // 4
+        [155, 211, 160, 255], // 5
+        [56, 76, 67, 255],    // h
+    ];
+    let idx = match ch {
+        b'.' => 0,
+        b's' => 1,
+        b'd' => 2,
+        b'D' => 3,
+        b'1' => 4,
+        b'2' => 5,
+        b'3' => 6,
+        b'4' => 7,
+        b'5' => 8,
+        b'h' => 9,
+        _ => 0,
+    };
+    let c = BASE[idx];
+    if c[3] == 0 {
+        return TRANSPARENT;
+    }
+    // Variant 0 keeps the supplied colours exactly; the others reuse the same
+    // sprite with a subtle day/night shift.
+    const BRIGHTNESS: [f32; 4] = [1.0, 0.88, 1.10, 0.96];
+    let k = BRIGHTNESS[((variant / 4) as usize) % BRIGHTNESS.len()];
+    [
+        (c[0] as f32 * k).min(255.0) as u8,
+        (c[1] as f32 * k).min(255.0) as u8,
+        (c[2] as f32 * k).min(255.0) as u8,
+        if c[3] == 255 {
+            255
+        } else {
+            ((c[3] as f32 * k).min(255.0) as u8).max(1)
+        },
+    ]
+}
+
+/// A solid tile is the supplied pixel-art spruce standing on dark woodland
+/// ground. Mirroring and a small lightness shift give the sixteen wall ids the
+/// same variation role as the original stone blocks, without redrawing a new tree.
+fn draw_forest_wall(variant: u32) -> Canvas {
+    let mut c = Canvas::new(CELL, CELL);
+    let backgrounds = [
+        [12, 30, 21, 255],
+        [16, 36, 24, 255],
+        [10, 33, 25, 255],
+        [18, 38, 23, 255],
+    ];
+    let bg = backgrounds[((variant / 2) as usize) % backgrounds.len()];
+    c.fill(0, 0, 16, 16, bg);
+    let bg_dark = [
+        (bg[0] as u32 * 3 / 4) as u8,
+        (bg[1] as u32 * 3 / 4) as u8,
+        (bg[2] as u32 * 3 / 4) as u8,
+        255,
+    ];
+    c.dither(0, 0, 16, 16, bg_dark, 11, variant * 13 + 5);
+
+    let flip = variant & 1 == 1;
+    for y in 0..CELL as usize {
+        let row = SPRUCE_ROWS[y].as_bytes();
+        for x in 0..CELL as usize {
+            let src = if flip { CELL as usize - 1 - x } else { x };
+            let p = spruce_pixel(row[src], variant);
+            if p[3] == 0 {
+                continue;
+            }
+            // Blend the sprite's soft shadow over the background instead of
+            // punching a hole through the wall.
+            if p[3] < 255 {
+                let old = c.get(x as i32, y as i32);
+                let a = p[3] as u32;
+                let inv = 255 - a;
+                let blended = [
+                    ((p[0] as u32 * a + old[0] as u32 * inv) / 255) as u8,
+                    ((p[1] as u32 * a + old[1] as u32 * inv) / 255) as u8,
+                    ((p[2] as u32 * a + old[2] as u32 * inv) / 255) as u8,
+                    255,
+                ];
+                c.set(x as i32, y as i32, blended);
+            } else {
+                c.set(x as i32, y as i32, p);
+            }
+        }
+    }
+    c
+}
+
+/// A destructible tree is scarred and splintered rather than cracked stone.
+fn draw_forest_crack(variant: u32) -> Canvas {
+    let mut c = draw_forest_wall(variant);
+    let dark = [26, 16, 8, 255];
+    let splinter = [170, 122, 56, 255];
+    let seed = variant * 29 + 7;
+    let mut x = 2 + (Canvas::hash(variant as i32, 0, seed) % 11) as i32;
+    let mut dir = if Canvas::hash(0, variant as i32, seed) & 1 == 0 {
+        1
+    } else {
+        -1
+    };
+    for y in 1..15 {
+        c.set(x, y, dark);
+        c.set(x + 1, y, splinter);
+        if y % 3 == 0 {
+            dir = -dir;
+            c.line(x, y, x + dir * 2, y - 2, splinter);
+        }
+        x = (x + dir).clamp(1, 13);
+    }
+    if variant >= 7 {
+        c.set(3, 3, YELLOW);
+        c.set(12, 12, [255, 240, 160, 255]);
+    }
+    c
+}
+
 /// Ashlar wall blocks: big courses with a mortar line, a lit bevel and a hard
 /// outline so a wall reads as a solid block against the floor.
 fn draw_wall(variant: u32) -> Canvas {
@@ -415,6 +632,11 @@ fn draw_letter(letter: u8, base: Canvas) -> Canvas {
         }
     }
     c
+}
+
+/// Engraved letters in forest levels are carved into a tree trunk.
+fn draw_forest_letter(letter: u8, variant: u32) -> Canvas {
+    draw_letter(letter, draw_forest_wall(variant))
 }
 
 /// A two-tile teleporter, drawn as a whirling stone arch. Rendered stretched
@@ -676,6 +898,24 @@ pub fn build_atlas() -> Atlas {
     put(CELL_TELEPORT, &draw_teleporter(false));
     put(CELL_SECRET, &draw_teleporter(true));
 
+    // Forest paint uses the same tile ids, so switching themes never changes
+    // collision or gameplay; it only picks a different atlas row here.
+    for v in 0..4 {
+        put(CELL_FOREST_FLOOR + v, &draw_forest_floor(v));
+    }
+    for v in 0..16 {
+        put(CELL_FOREST_WALL + v, &draw_forest_wall(v));
+    }
+    for v in 0..10 {
+        put(CELL_FOREST_CRACK + v, &draw_forest_crack(v));
+    }
+    for (i, letter) in (b'a'..=b'z').enumerate() {
+        put(
+            CELL_FOREST_LETTER + i as u32,
+            &draw_forest_letter(letter, i as u32 % 16),
+        );
+    }
+
     for dir in 0..4u32 {
         for stage in 0..4u32 {
             put(
@@ -744,7 +984,6 @@ pub fn build_atlas() -> Atlas {
             big.blit(&draw_monster_frame(kind, idx), cx as i32, cy as i32);
         }
     }
-
     Atlas { texture: big.px }
 }
 
@@ -852,6 +1091,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn forest_cells_stay_inside_the_atlas_without_overlap() {
+        let ranges = [
+            (CELL_FOREST_FLOOR, CELL_FOREST_FLOOR + 3),
+            (CELL_FOREST_WALL, CELL_FOREST_WALL + 15),
+            (CELL_FOREST_CRACK, CELL_FOREST_CRACK + 9),
+            (CELL_FOREST_LETTER, CELL_FOREST_LETTER + 25),
+        ];
+        for (first, last) in ranges {
+            assert!(last < ATLAS_CELLS * ATLAS_CELLS);
+            assert!(
+                last < (MON_Y0 / CELL) * ATLAS_CELLS,
+                "forest range {first}..={last} would overlap the monster region"
+            );
+            for (other_first, other_last) in ranges {
+                if other_first == first {
+                    continue;
+                }
+                assert!(
+                    last < other_first || other_last < first,
+                    "forest range {first}..={last} overlaps {other_first}..={other_last}"
+                );
+            }
+            for other in [
+                CELL_FLOOR,
+                CELL_WALL + 15,
+                CELL_CRACK + 9,
+                CELL_TELEPORT,
+                CELL_SECRET,
+                CELL_ITEM + 3,
+                CELL_PLAYER + 15,
+            ] {
+                assert!(
+                    other < first || other > last,
+                    "cell {other} overlaps the forest range {first}..={last}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forest_tiles_are_green_distinct_woodland_art() {
+        assert_ne!(draw_wall(0).px, draw_forest_wall(0).px);
+        assert_ne!(draw_floor(0).px, draw_forest_floor(0).px);
+
+        // Variant 0 uses the supplied spruce exactly: its tip and upper crown
+        // are the source sprite's grey-green and pale-green pixels.
+        let spruce = draw_forest_wall(0);
+        assert_eq!(spruce.get(5, 0), [56, 76, 67, 255]);
+        assert_eq!(spruce.get(5, 1), [155, 211, 160, 255]);
+
+        for count in [4u32, 16, 10] {
+            let mut seen = std::collections::HashSet::new();
+            for v in 0..count {
+                let art = match count {
+                    4 => draw_forest_floor(v),
+                    16 => draw_forest_wall(v),
+                    _ => draw_forest_crack(v),
+                };
+                assert!(
+                    seen.insert(art.px),
+                    "forest variant {v} duplicates an earlier one"
+                );
+            }
+        }
+
+        // The atlas really contains the new painters, not empty cells.
+        let atlas = build_atlas();
+        let cell = CELL_FOREST_WALL + 5;
+        let x = (cell % ATLAS_CELLS) * CELL;
+        let y = (cell / ATLAS_CELLS) * CELL;
+        let mut got = vec![0u8; (CELL * CELL * 4) as usize];
+        for row in 0..CELL as usize {
+            let src = ((y as usize + row) * ATLAS_SIZE as usize + x as usize) * 4;
+            let dst = row * CELL as usize * 4;
+            got[dst..dst + CELL as usize * 4]
+                .copy_from_slice(&atlas.texture[src..src + CELL as usize * 4]);
+        }
+        assert_eq!(got, draw_forest_wall(5).px);
     }
 
     #[test]

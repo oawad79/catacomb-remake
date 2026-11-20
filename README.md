@@ -45,6 +45,9 @@ only when its pool is empty.
 | Any key / mouse click (splash) | Dismiss the splash and show the main menu; Esc opens the exit confirmation |
 | Up / Down (title) | Select a menu row |
 | Left / Right (title) | Change the selected row (toggle mode or change level) |
+| Up / Down (config) | Select `PAINT` or `BACK` |
+| Left / Right / Fire (config) | Toggle paint, or return from `BACK` |
+| Esc (config) | Return to the main menu |
 
 An interactive launch opens on an animated splash screen made from the game's
 own EGA stone and sprites. Press any key or click a mouse button to dismiss it;
@@ -63,7 +66,13 @@ Watabou dungeon pool); the LEVEL row picks the starting level. In `ORIGINAL`
 mode it selects one of the ten shipped levels. In `WATABOU` mode it selects any
 of the 500+ fetched dungeons directly, so the number can reach `519` or more.
 Every Watabou dungeon uses Large density, and its contents are deterministic:
-no seed or size field is shown. Select START and press Fire or Enter to begin.
+no seed or size field is shown. Select CONFIG and press Fire or Enter to open
+the paint settings: `PAINT` toggles between `CATACOMB` (the original stone
+catacomb) and `FOREST` (the supplied pixel-art spruce stands on woodland ground,
+with grass and splintered underbrush instead of stone walls), and `BACK` returns
+here. Paint is cosmetic only: level layouts,
+collision, spawning and gameplay never change. Esc also returns here from
+configuration. Select START and press Fire or Enter to begin.
 Pressing Esc during a run pauses the game and asks `RETURN TO MAIN MENU?`; Enter or
 Fire confirms and returns here, Esc cancels. On the main menu Esc returns to the
 splash. On the splash Esc asks `EXIT THE GAME?`; Enter or Fire closes the window,
@@ -123,8 +132,11 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 - The player's missiles are the original EGA fireballs too: the 8x8 `shot`
   (tiles 154..161) and 2x2 `bigshot` (tiles 448..479), each with four facings
   and two animation frames. Small shots alternate between the wizard's two
-  sides on every shot, just like `playshoot()`'s `side ^= 1`. Monster missiles
-  reuse the same fireball sprites, facings and two-frame animation.
+  sides on every shot, just like `playshoot()`'s `side ^= 1`. A big shot is not
+  an infinite beam: it kills up to five small monsters or two larger ones and
+  then vanishes, while a dragon has a 50% chance of dying outright and always
+  stops the missile. Monster missiles reuse the same fireball sprites, facings
+  and two-frame animation.
 - The eight monster types are drawn from the original EGA tiles too: goblin
   (tiles 320..383), skeleton (384..447), ogre (512..655), gargoyle (683..938),
   dragon (987..1386), plus the two guns (504..507 and 508..511). These are the
@@ -237,6 +249,7 @@ Set these environment variables before running for reproducible captures:
 | `CATACOMB_AUTOPLAY=N` | Start on level `N` with the capture autopilot |
 | `CATACOMB_DEMO=1` | Start the scripted gameplay autopilot from the title |
 | `CATACOMB_WATABOU=1` | Start the title picker in WATABOU mode (`CATACOMB_PROCEDURAL=1` is a legacy alias) |
+| `CATACOMB_THEME=forest` | Start with the FOREST paint selected (`CATACOMB_THEME=catacomb` is the default) |
 | `CATACOMB_START=x,y` | Place the player on an exact tile |
 | `CATACOMB_FIXED_DT=1` | Run at a fixed 1/60 s simulation step |
 | `CATACOMB_DEBUG=1` | Print mode, player/camera, entity and vertex counts |
