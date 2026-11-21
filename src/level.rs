@@ -95,6 +95,8 @@ pub struct MonsterSpawn {
     /// brushes store the tile under the visible sprite centre instead, so a
     /// click lands exactly on the monster even for even-sized footprints.
     pub centered: bool,
+    /// Index into the runtime custom-monster pool. `None` uses original art.
+    pub custom: Option<u8>,
 }
 
 impl MonsterSpawn {
@@ -224,18 +226,21 @@ impl Level {
                         y: y as i32,
                         kind: t - 0xE8,
                         centered: false,
+                        custom: None,
                     }),
                     0xEE => monsters.push(MonsterSpawn {
                         x: x as i32,
                         y: y as i32,
                         kind: 6,
                         centered: false,
+                        custom: None,
                     }),
                     0xEF => monsters.push(MonsterSpawn {
                         x: x as i32,
                         y: y as i32,
                         kind: 7,
                         centered: false,
+                        custom: None,
                     }),
                     _ => {}
                 }
@@ -336,6 +341,7 @@ impl Level {
                     "y": m.y - y0,
                     "kind": m.kind,
                     "centered": m.centered,
+                    "custom": m.custom,
                 })
             })
             .collect();
@@ -491,6 +497,10 @@ impl Level {
                     ),
                     kind,
                     centered,
+                    custom: m
+                        .get("custom")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|v| v.min(255) as u8),
                 });
             }
         }
@@ -1237,6 +1247,7 @@ pub fn load_watabou_asset(index: usize, level_index: usize) -> Result<Level, Str
                         y,
                         kind: wanted,
                         centered: false,
+                        custom: None,
                     });
                     if footprint >= 4 {
                         large_spawns += 1;
@@ -1273,6 +1284,7 @@ pub fn load_watabou_asset(index: usize, level_index: usize) -> Result<Level, Str
                     y,
                     kind: 0,
                     centered: false,
+                    custom: None,
                 });
                 break;
             }
@@ -1290,6 +1302,7 @@ pub fn load_watabou_asset(index: usize, level_index: usize) -> Result<Level, Str
                         y,
                         kind: 0,
                         centered: false,
+                        custom: None,
                     });
                     break 'search;
                 }
@@ -2413,6 +2426,7 @@ fn build_candidate(seed: u64, level_index: usize, size: DungeonSize) -> Candidat
                         y,
                         kind: k,
                         centered: false,
+                        custom: None,
                     });
                     placed = true;
                     break;
@@ -3036,6 +3050,7 @@ mod tests {
             y: 9,
             kind: 4,
             centered: true,
+            custom: None,
         });
         level.cell_scale = 3;
 

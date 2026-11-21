@@ -3,11 +3,19 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::art::*;
+use crate::custom_monster::{
+    BUILTIN_COUNT as BUILTIN_MONSTER_COUNT, CustomMonster, GRID as MONSTER_GRID,
+    PALETTE as MONSTER_PALETTE, TRANSPARENT as MONSTER_TRANSPARENT, builtin_monsters,
+};
 use crate::game::{
-    BODY_MAX, ConfigRow, EDITOR_BOTTOM, EDITOR_BRUSHES, EDITOR_BUTTON_Y, EDITOR_PALETTE_CELL,
-    EDITOR_PANEL_W, EDITOR_PANEL_X, EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP, EditorBrush,
-    EditorRow, EditorSource, EffectKind, Game, Mode, PaintTheme, TILE_PX, TitleRow, VIRTUAL_H,
-    VIRTUAL_W, editor_palette_cell,
+    BODY_MAX, ConfigRow, DESIGNER_BUTTON_STEP, DESIGNER_BUTTON_Y, DESIGNER_CANVAS_X,
+    DESIGNER_CANVAS_Y, DESIGNER_PALETTE_CELL, DESIGNER_PALETTE_COLS, DESIGNER_PALETTE_GAP,
+    DESIGNER_PALETTE_X, DESIGNER_PALETTE_Y, DESIGNER_PANEL_W, DESIGNER_PANEL_X, DESIGNER_PIXEL,
+    DESIGNER_TEMPLATE_CELL, DESIGNER_TEMPLATE_COLS, DESIGNER_TEMPLATE_ROWS, DESIGNER_TEMPLATE_X,
+    EDITOR_BOTTOM, EDITOR_BUTTON_Y, EDITOR_PALETTE_CELL, EDITOR_PANEL_W, EDITOR_PANEL_X,
+    EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP, EditorBrush, EditorRow, EditorSource, EffectKind,
+    Game, Mode, PaintTheme, TILE_PX, TitleRow, VIRTUAL_H, VIRTUAL_W, designer_template_cell,
+    editor_brush_at, editor_palette_cell, monster_behavior_name,
 };
 use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
 
@@ -183,6 +191,10 @@ pub fn build(game: &Game, b: &mut Batch) {
         }
         Mode::Editor => {
             draw_editor(game, b);
+            return;
+        }
+        Mode::MonsterDesigner => {
+            draw_designer(game, b);
             return;
         }
         _ => draw_world(game, b),
@@ -491,15 +503,34 @@ fn draw_world(game: &Game, b: &mut Batch) {
                 } else {
                     [1.0, 1.0, 1.0, 1.0]
                 };
-                // The padded 40x40 cell is drawn at 2x (80 virtual pixels)
-                // centred on the creature; the opaque sprite inside it keeps
-                // its native size (size * 8 pixels, doubled).
-                b.monster_cell(
-                    m.x * 16.0 - MON_CELL as f32 + ox,
-                    m.y * 16.0 - MON_CELL as f32 + oy,
-                    cell,
-                    [tint[0] * base, tint[1] * base, tint[2] * base, 1.0],
-                );
+                let color = [tint[0] * base, tint[1] * base, tint[2] * base, 1.0];
+                if let Some(custom) = m
+                    .custom
+                    .and_then(|index| game.custom_monsters.get(index as usize))
+                {
+                    // A custom monster is a 16x16 design scaled to one virtual
+                    // pixel per design pixel per footprint tile, so it occupies
+                    // the same on-screen body as the original behaviour.
+                    let size = m.size as f32 * TILE_PX;
+                    draw_custom_sprite(
+                        b,
+                        custom,
+                        m.x * TILE_PX - size * 0.5 + ox,
+                        m.y * TILE_PX - size * 0.5 + oy,
+                        size,
+                        color,
+                    );
+                } else {
+                    // The padded 40x40 cell is drawn at 2x (80 virtual pixels)
+                    // centred on the creature; the opaque sprite inside it keeps
+                    // its native size (size * 8 pixels, doubled).
+                    b.monster_cell(
+                        m.x * 16.0 - MON_CELL as f32 + ox,
+                        m.y * 16.0 - MON_CELL as f32 + oy,
+                        cell,
+                        color,
+                    );
+                }
                 if m.hp > 0 && m.max_hp > 3 {
                     let frac = (m.hp as f32 / m.max_hp as f32).clamp(0.0, 1.0);
                     let size = m.size as f32 * 16.0;
@@ -941,7 +972,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
 
     let rows = game.title_rows();
     for (i, &row) in rows.iter().enumerate() {
-        let y = py + 68.0 + i as f32 * 20.0;
+        let y = py + 68.0 + i as f32 * 18.0;
         let focused = i == game.title_focus;
 
         if focused {
@@ -961,6 +992,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
             TitleRow::Level => "LEVEL",
             TitleRow::Config => "CONFIG",
             TitleRow::Editor => "EDITOR",
+            TitleRow::Monster => "MONSTER",
             TitleRow::Start => "START",
         };
         let label_color = if focused { WHITE_F } else { LGRAY_F };
@@ -977,6 +1009,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
             }
             TitleRow::Config => "PAINT / LEVEL ART".to_string(),
             TitleRow::Editor => "DRAW / PLACE MONSTERS".to_string(),
+            TitleRow::Monster => "DESIGN CUSTOM SPRITES".to_string(),
             TitleRow::Start => "PRESS FIRE / ENTER".to_string(),
         };
         let value_color = if focused {
@@ -1224,13 +1257,20 @@ fn draw_editor(game: &Game, b: &mut Batch) {
             continue;
         }
         let size = 28.0;
-        b.monster_cell_scaled(
-            cx - size * 0.5,
-            cy - size * 0.5,
-            monster_frame_index(m.kind, 0),
-            size,
-            WHITE_F,
-        );
+        if let Some(custom) = m
+            .custom
+            .and_then(|index| game.custom_monsters.get(index as usize))
+        {
+            draw_custom_sprite(b, custom, cx - size * 0.5, cy - size * 0.5, size, WHITE_F);
+        } else {
+            b.monster_cell_scaled(
+                cx - size * 0.5,
+                cy - size * 0.5,
+                monster_frame_index(m.kind, 0),
+                size,
+                WHITE_F,
+            );
+        }
     }
 
     // ---- hovered tile ----
@@ -1389,9 +1429,13 @@ fn draw_editor_panel(game: &Game, b: &mut Batch) {
         game.editor.focused_row() == EditorRow::Height,
     );
 
-    // Clickable brush palette: one icon per brush, highlighted when selected.
-    b.text_center(x + w * 0.5, 128.0, 0.9, "BRUSH PALETTE", YELLOW_F);
-    for (index, brush) in EDITOR_BRUSHES.iter().enumerate() {
+    // Clickable brush palette: built-ins first, then saved custom monsters.
+    let brush_count = game.brush_count();
+    b.text_center(x + w * 0.5, 120.0, 0.9, "BRUSH PALETTE", YELLOW_F);
+    for index in 0..brush_count {
+        let Some(brush) = editor_brush_at(&game.custom_monsters, index) else {
+            break;
+        };
         let (ix, iy) = editor_palette_cell(index);
         if index == game.editor.brush_index {
             b.cell(
@@ -1420,15 +1464,15 @@ fn draw_editor_panel(game: &Game, b: &mut Batch) {
             CELL_BLACK,
             [0.95, 0.95, 0.95, 1.0],
         );
-        draw_editor_brush_icon(b, *brush, ix, iy, EDITOR_PALETTE_CELL);
+        draw_editor_brush_icon(b, brush, &game.custom_monsters, ix, iy, EDITOR_PALETTE_CELL);
     }
     let selected = format!(
         "{:02}/{:02} {}",
         game.editor.brush_index + 1,
-        EDITOR_BRUSHES.len(),
-        game.editor.brush().label()
+        brush_count,
+        game.brush_label()
     );
-    b.text_center(x + w * 0.5, 226.0, 0.9, &selected, CYAN_F);
+    b.text_center(x + w * 0.5, 228.0, 0.9, &selected, CYAN_F);
 
     editor_panel_row(
         b,
@@ -1506,8 +1550,21 @@ fn editor_panel_row(
     );
 }
 
-fn draw_editor_brush_icon(b: &mut Batch, brush: EditorBrush, x: f32, y: f32, size: f32) {
+fn draw_editor_brush_icon(
+    b: &mut Batch,
+    brush: EditorBrush,
+    custom: &[CustomMonster],
+    x: f32,
+    y: f32,
+    size: f32,
+) {
     if let Some(kind) = brush.monster_kind() {
+        if let EditorBrush::Custom { index, .. } = brush {
+            if let Some(monster) = custom.get(index as usize) {
+                draw_custom_sprite(b, monster, x, y, size, WHITE_F);
+                return;
+            }
+        }
         b.monster_cell_scaled(x, y, monster_frame_index(kind, 0), size, WHITE_F);
         return;
     }
@@ -1529,9 +1586,372 @@ fn draw_editor_brush_icon(b: &mut Batch, brush: EditorBrush, x: f32, y: f32, siz
     b.cell(x, y, size, size, cell, WHITE_F);
 }
 
+fn ega_tint(rgba: [u8; 4], tint: [f32; 4]) -> [f32; 4] {
+    [
+        rgba[0] as f32 / 255.0 * tint[0],
+        rgba[1] as f32 / 255.0 * tint[1],
+        rgba[2] as f32 / 255.0 * tint[2],
+        rgba[3] as f32 / 255.0 * tint[3],
+    ]
+}
+
+/// Draw a player-designed 16x16 sprite scaled into a square of `size` pixels.
+/// Transparent cells are skipped so the canvas grid or dungeon floor shows
+/// through them.
+fn draw_custom_sprite(
+    b: &mut Batch,
+    monster: &CustomMonster,
+    x: f32,
+    y: f32,
+    size: f32,
+    tint: [f32; 4],
+) {
+    let px = size / MONSTER_GRID as f32;
+    for gy in 0..MONSTER_GRID {
+        for gx in 0..MONSTER_GRID {
+            let color = monster.get(gx, gy);
+            if color == MONSTER_TRANSPARENT {
+                continue;
+            }
+            let Some((_, rgba)) = MONSTER_PALETTE.get(color as usize) else {
+                continue;
+            };
+            b.cell(
+                x + gx as f32 * px,
+                y + gy as f32 * px,
+                px,
+                px,
+                CELL_WHITE,
+                ega_tint(*rgba, tint),
+            );
+        }
+    }
+}
+
+/// The designer title is centred over the canvas, not the whole window, so it
+/// never runs underneath the settings panel on the right.
+const DESIGNER_TITLE_SIZE: f32 = 2.0;
+
+fn designer_title_center_x() -> f32 {
+    DESIGNER_CANVAS_X + MONSTER_GRID as f32 * DESIGNER_PIXEL * 0.5
+}
+
+/// The palette heading belongs over the swatch grid, not over the whole panel;
+/// centring it on the panel would draw it on top of the preview heading.
+const DESIGNER_PREVIEW_LABEL_X: f32 = 480.0;
+
+fn designer_palette_center_x() -> f32 {
+    let grid_width = DESIGNER_PALETTE_COLS as f32 * DESIGNER_PALETTE_CELL
+        + (DESIGNER_PALETTE_COLS - 1) as f32 * DESIGNER_PALETTE_GAP;
+    DESIGNER_PALETTE_X + grid_width * 0.5
+}
+
+fn draw_designer(game: &Game, b: &mut Batch) {
+    let canvas_size = MONSTER_GRID as f32 * DESIGNER_PIXEL;
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    b.text_center_shadow(
+        designer_title_center_x(),
+        8.0,
+        DESIGNER_TITLE_SIZE,
+        "MONSTER DESIGNER",
+        [1.0, 0.9, 0.4, 1.0],
+    );
+
+    b.text(
+        DESIGNER_CANVAS_X,
+        30.0,
+        1.0,
+        "16 x 16 PIXEL CANVAS",
+        YELLOW_F,
+    );
+    for gy in 0..MONSTER_GRID {
+        for gx in 0..MONSTER_GRID {
+            let checker = if (gx + gy) % 2 == 0 { 0.10 } else { 0.14 };
+            b.cell(
+                DESIGNER_CANVAS_X + gx as f32 * DESIGNER_PIXEL,
+                DESIGNER_CANVAS_Y + gy as f32 * DESIGNER_PIXEL,
+                DESIGNER_PIXEL,
+                DESIGNER_PIXEL,
+                CELL_WHITE,
+                [checker, checker, checker + 0.02, 1.0],
+            );
+        }
+    }
+    draw_custom_sprite(
+        b,
+        &game.designer.monster,
+        DESIGNER_CANVAS_X,
+        DESIGNER_CANVAS_Y,
+        canvas_size,
+        WHITE_F,
+    );
+    for step in (0..=MONSTER_GRID).step_by(4) {
+        let p = step as f32 * DESIGNER_PIXEL;
+        let grid = [0.45, 0.5, 0.58, 0.35];
+        b.cell(
+            DESIGNER_CANVAS_X + p,
+            DESIGNER_CANVAS_Y,
+            1.0,
+            canvas_size,
+            CELL_WHITE,
+            grid,
+        );
+        b.cell(
+            DESIGNER_CANVAS_X,
+            DESIGNER_CANVAS_Y + p,
+            canvas_size,
+            1.0,
+            CELL_WHITE,
+            grid,
+        );
+    }
+    panel_border(
+        b,
+        DESIGNER_CANVAS_X,
+        DESIGNER_CANVAS_Y,
+        canvas_size,
+        canvas_size,
+    );
+    if let Some((px, py)) = game.designer.hover {
+        let edge = [1.0, 1.0, 0.3, 0.95];
+        let hx = DESIGNER_CANVAS_X + px as f32 * DESIGNER_PIXEL;
+        let hy = DESIGNER_CANVAS_Y + py as f32 * DESIGNER_PIXEL;
+        b.cell(hx, hy, DESIGNER_PIXEL, 1.0, CELL_WHITE, edge);
+        b.cell(
+            hx,
+            hy + DESIGNER_PIXEL - 1.0,
+            DESIGNER_PIXEL,
+            1.0,
+            CELL_WHITE,
+            edge,
+        );
+        b.cell(hx, hy, 1.0, DESIGNER_PIXEL, CELL_WHITE, edge);
+        b.cell(
+            hx + DESIGNER_PIXEL - 1.0,
+            hy,
+            1.0,
+            DESIGNER_PIXEL,
+            CELL_WHITE,
+            edge,
+        );
+    }
+
+    let x = DESIGNER_PANEL_X;
+    let w = DESIGNER_PANEL_W;
+    solid_panel(b, x, 8.0, w, 384.0);
+    b.text_center(x + w * 0.5, 12.0, 0.9, "MONSTER SETTINGS", YELLOW_F);
+
+    let name = if game.designer.name_focus {
+        format!("{}_", game.designer.monster.name)
+    } else {
+        game.designer.monster.name.clone()
+    };
+    editor_panel_row(b, x, 32.0, w, "NAME", &name, game.designer.name_focus);
+    editor_panel_row(
+        b,
+        x,
+        56.0,
+        w,
+        "BEHAVIOR",
+        &format!(
+            "< {} >",
+            monster_behavior_name(game.designer.monster.base_kind)
+        ),
+        false,
+    );
+
+    b.text_center(
+        designer_palette_center_x(),
+        84.0,
+        0.9,
+        "COLOR PALETTE",
+        YELLOW_F,
+    );
+    let stride = DESIGNER_PALETTE_CELL + DESIGNER_PALETTE_GAP;
+    for index in 0..=16usize {
+        let swatch = index as i8 - 1;
+        let col = index % DESIGNER_PALETTE_COLS;
+        let row = index / DESIGNER_PALETTE_COLS;
+        let sx = DESIGNER_PALETTE_X + col as f32 * stride;
+        let sy = DESIGNER_PALETTE_Y + row as f32 * stride;
+        let selected = swatch == game.designer.color;
+        b.cell(
+            sx - 2.0,
+            sy - 2.0,
+            DESIGNER_PALETTE_CELL + 4.0,
+            DESIGNER_PALETTE_CELL + 4.0,
+            CELL_WHITE,
+            if selected {
+                [1.0, 0.9, 0.2, 0.95]
+            } else {
+                [0.25, 0.28, 0.32, 0.9]
+            },
+        );
+        if swatch == MONSTER_TRANSPARENT {
+            b.cell(
+                sx,
+                sy,
+                DESIGNER_PALETTE_CELL,
+                DESIGNER_PALETTE_CELL,
+                CELL_BLACK,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            b.text(sx + 3.0, sy + 3.0, 0.8, "X", RED_F);
+        } else {
+            let rgba = MONSTER_PALETTE[swatch as usize].1;
+            b.cell(
+                sx,
+                sy,
+                DESIGNER_PALETTE_CELL,
+                DESIGNER_PALETTE_CELL,
+                CELL_WHITE,
+                rgba.map(|v| v as f32 / 255.0),
+            );
+        }
+    }
+
+    b.text(DESIGNER_PREVIEW_LABEL_X, 84.0, 0.9, "PREVIEW", YELLOW_F);
+    draw_custom_sprite(b, &game.designer.monster, 532.0, 104.0, 72.0, WHITE_F);
+    panel_border(b, 532.0, 104.0, 72.0, 72.0);
+    b.text(
+        DESIGNER_PREVIEW_LABEL_X,
+        188.0,
+        0.85,
+        &format!(
+            "BEHAVIOR: {}",
+            monster_behavior_name(game.designer.monster.base_kind)
+        ),
+        CYAN_F,
+    );
+    b.text(
+        DESIGNER_PREVIEW_LABEL_X,
+        202.0,
+        0.8,
+        &format!("SAVED: {}", game.custom_monsters.len()),
+        LGRAY_F,
+    );
+
+    b.text(
+        DESIGNER_TEMPLATE_X,
+        210.0,
+        0.75,
+        "TEMPLATES: GAME + SAVED",
+        YELLOW_F,
+    );
+    let slots = DESIGNER_TEMPLATE_COLS * DESIGNER_TEMPLATE_ROWS;
+    for index in 0..slots {
+        let source = if index < BUILTIN_MONSTER_COUNT {
+            builtin_monsters().get(index)
+        } else {
+            game.custom_monsters.get(index - BUILTIN_MONSTER_COUNT)
+        };
+        let Some(monster) = source else {
+            continue;
+        };
+        let (tx, ty) = designer_template_cell(index);
+        let selected = index == game.designer.template_index;
+        b.cell(
+            tx - 2.0,
+            ty - 2.0,
+            DESIGNER_TEMPLATE_CELL + 4.0,
+            DESIGNER_TEMPLATE_CELL + 4.0,
+            CELL_WHITE,
+            if selected {
+                [1.0, 0.9, 0.2, 0.95]
+            } else {
+                [0.22, 0.25, 0.3, 0.9]
+            },
+        );
+        b.cell(
+            tx,
+            ty,
+            DESIGNER_TEMPLATE_CELL,
+            DESIGNER_TEMPLATE_CELL,
+            CELL_BLACK,
+            [0.08, 0.09, 0.12, 1.0],
+        );
+        draw_custom_sprite(b, monster, tx, ty, DESIGNER_TEMPLATE_CELL, WHITE_F);
+    }
+
+    let message = if game.designer.message.is_empty() {
+        "CLICK A TEMPLATE OR PIXEL".to_string()
+    } else {
+        game.designer.message.clone()
+    };
+    b.text(x + 8.0, 262.0, 0.85, &message, CYAN_F);
+
+    editor_panel_row(
+        b,
+        x,
+        DESIGNER_BUTTON_Y,
+        w,
+        "SAVE",
+        "SAVE NEW MONSTER",
+        false,
+    );
+    editor_panel_row(
+        b,
+        x,
+        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP,
+        w,
+        "CLEAR",
+        "RESET ALL PIXELS",
+        false,
+    );
+    editor_panel_row(
+        b,
+        x,
+        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 2.0,
+        w,
+        "LOAD",
+        "LOAD NEXT SAVED",
+        false,
+    );
+    editor_panel_row(
+        b,
+        x,
+        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 3.0,
+        w,
+        "IMAGE",
+        "IMPORT FROM FILE",
+        false,
+    );
+    editor_panel_row(
+        b,
+        x,
+        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 4.0,
+        w,
+        "BACK",
+        "MAIN MENU",
+        false,
+    );
+    b.text(
+        x + 8.0,
+        384.0,
+        0.7,
+        "LMB DRAW  RMB ERASE  ENTER SAVE  DRAG IMAGE",
+        [0.58, 0.63, 0.7, 1.0],
+    );
+    b.text_center(
+        designer_title_center_x(),
+        356.0,
+        0.85,
+        "CLICK X TO ERASE",
+        [0.72, 0.76, 0.82, 1.0],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::{DESIGNER_TEMPLATE_GAP, DESIGNER_TEMPLATE_Y};
 
     #[test]
     fn editor_builds_a_canvas_and_toolbar() {
@@ -1541,5 +1961,60 @@ mod tests {
         build(&game, &mut batch);
         assert!(!batch.atlas.is_empty(), "editor drew no tiles");
         assert!(!batch.font.is_empty(), "editor drew no labels");
+    }
+
+    #[test]
+    fn designer_builds_a_canvas_palette_and_controls() {
+        let mut game = Game::new();
+        game.open_designer();
+        game.designer.monster.set(0, 0, 14);
+        game.designer.monster.set(15, 15, 15);
+        let mut batch = Batch::default();
+        build(&game, &mut batch);
+        assert!(!batch.atlas.is_empty(), "designer drew no pixels");
+        assert!(!batch.font.is_empty(), "designer drew no labels");
+    }
+
+    #[test]
+    fn designer_template_grid_and_actions_fit_the_panel() {
+        let stride = DESIGNER_TEMPLATE_CELL + DESIGNER_TEMPLATE_GAP;
+        let grid_right = DESIGNER_TEMPLATE_X
+            + DESIGNER_TEMPLATE_COLS as f32 * DESIGNER_TEMPLATE_CELL
+            + (DESIGNER_TEMPLATE_COLS - 1) as f32 * DESIGNER_TEMPLATE_GAP;
+        let grid_bottom = DESIGNER_TEMPLATE_Y
+            + DESIGNER_TEMPLATE_ROWS as f32 * DESIGNER_TEMPLATE_CELL
+            + (DESIGNER_TEMPLATE_ROWS - 1) as f32 * DESIGNER_TEMPLATE_GAP;
+        assert!(grid_right <= VIRTUAL_W - 16.0, "templates run off screen");
+        assert!(grid_bottom <= 262.0, "templates overlap the status line");
+        assert!(
+            grid_bottom < DESIGNER_BUTTON_Y,
+            "templates overlap the buttons"
+        );
+        assert!(stride > DESIGNER_TEMPLATE_CELL);
+        let last_button_bottom = DESIGNER_BUTTON_Y + 4.0 * DESIGNER_BUTTON_STEP + 18.0;
+        assert!(
+            last_button_bottom <= 376.0,
+            "the five action rows no longer fit: {last_button_bottom}"
+        );
+    }
+
+    #[test]
+    fn designer_title_stays_left_of_the_settings_panel() {
+        let title_width = "MONSTER DESIGNER".chars().count() as f32 * 8.0 * DESIGNER_TITLE_SIZE;
+        let right = designer_title_center_x() + title_width * 0.5;
+        assert!(
+            right <= DESIGNER_PANEL_X - 8.0,
+            "title would overlap the settings panel: {right}"
+        );
+    }
+
+    #[test]
+    fn designer_palette_heading_does_not_overlap_preview_heading() {
+        let palette_width = "COLOR PALETTE".chars().count() as f32 * 8.0 * 0.9;
+        let palette_right = designer_palette_center_x() + palette_width * 0.5;
+        assert!(
+            palette_right < DESIGNER_PREVIEW_LABEL_X,
+            "palette heading would overlap preview: {palette_right}"
+        );
     }
 }

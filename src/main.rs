@@ -6,6 +6,7 @@
 
 mod art;
 mod audio;
+mod custom_monster;
 mod game;
 mod gfx;
 mod level;
@@ -14,6 +15,7 @@ mod player_art;
 mod render;
 mod shot_art;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -54,6 +56,11 @@ struct Edges {
     left: bool,
     right: bool,
     mouse_pressed: bool,
+    /// Printable character and Backspace edge used by monster naming.
+    typed: Option<char>,
+    backspace: bool,
+    /// File dropped onto the window, imported by the monster designer.
+    dropped_file: Option<PathBuf>,
 }
 
 /// Any real input counts as "touching" the title screen. This must include
@@ -226,6 +233,31 @@ impl State {
             return;
         }
 
+        // The designer owns typing and its own arrow/Enter shortcuts. Keep it
+        // out of the gameplay key map so letters such as N do not fire items.
+        if self.game.mode == game::Mode::MonsterDesigner {
+            if pressed && !event.repeat {
+                if let Key::Character(c) = &event.logical_key {
+                    self.edges.typed = c.chars().next();
+                }
+                if matches!(event.logical_key, Key::Named(NamedKey::Backspace)) {
+                    self.edges.backspace = true;
+                }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    use winit::keyboard::KeyCode as K;
+                    match code {
+                        K::ArrowUp => self.edges.up = true,
+                        K::ArrowDown => self.edges.down = true,
+                        K::ArrowLeft => self.edges.left = true,
+                        K::ArrowRight => self.edges.right = true,
+                        K::Enter | K::NumpadEnter => self.edges.start = true,
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
@@ -288,7 +320,7 @@ impl State {
         }
     }
 
-    fn demo_input(&self, _input: game::Input) -> game::Input {
+    fn demo_input(&self, input: game::Input) -> game::Input {
         let f = self.frame_no;
         // Walk a four-way loop, turning early when the way ahead is solid so
         // capture runs always show movement instead of a wall bump.
@@ -327,6 +359,11 @@ impl State {
             mouse_left: false,
             mouse_right: false,
             mouse_pressed: false,
+            typed: None,
+            backspace: false,
+            // A dropped image also cancels attract mode; keep the edge so the
+            // designer can still import it on the next update.
+            dropped_file: input.dropped_file,
             editor_pan_x: 0.0,
             editor_pan_y: 0.0,
         }
@@ -349,7 +386,9 @@ impl State {
         let menu_left = std::mem::take(&mut self.edges.left);
         let menu_right = std::mem::take(&mut self.edges.right);
         let mouse_pressed = std::mem::take(&mut self.edges.mouse_pressed);
-        let input = game::Input {
+        let typed = self.edges.typed.take();
+        let backspace = std::mem::take(&mut self.edges.backspace);
+        let mut input = game::Input {
             up: self.held.up,
             down: self.held.down,
             left: self.held.left,
@@ -372,9 +411,32 @@ impl State {
             mouse_left: self.held.mouse_left,
             mouse_right: self.held.mouse_right,
             mouse_pressed,
+            typed,
+            backspace,
+            dropped_file: self.edges.dropped_file.take(),
             editor_pan_x: self.held.pan_right as i32 as f32 - self.held.pan_left as i32 as f32,
             editor_pan_y: self.held.pan_down as i32 as f32 - self.held.pan_up as i32 as f32,
         };
+        // The designer's IMAGE button only raises a request inside the game;
+        // opening a native dialog here keeps synchronous OS UI out of the
+        // simulation and feeds the chosen path back through the normal input.
+        if std::mem::take(&mut self.game.designer.import_requested)
+            && self.game.mode == game::Mode::MonsterDesigner
+        {
+            let picked = rfd::FileDialog::new()
+                .add_filter(
+                    "Images",
+                    &[
+                        "png", "jpg", "jpeg", "bmp", "gif", "tga", "webp", "pnm", "ppm",
+                    ],
+                )
+                .pick_file();
+            if let Some(path) = picked {
+                input.dropped_file = Some(path);
+            } else {
+                self.game.designer.message = "IMAGE IMPORT CANCELLED".to_string();
+            }
+        }
         // Record activity before any scripted demo input replaces the real
         // keyboard state, otherwise the demo would keep its own idle timer
         // awake and menu interaction would still be ignored.
@@ -531,6 +593,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 state.cursor = None;
+            }
+            WindowEvent::DroppedFile(path) => {
+                state.edges.dropped_file = Some(path);
             }
             WindowEvent::MouseInput {
                 state: button_state,

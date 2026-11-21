@@ -8,8 +8,13 @@
 //! refresh waits for two vertical retraces).
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 use crate::audio::Sfx;
+use crate::custom_monster::{
+    self, BUILTIN_COUNT as BUILTIN_MONSTER_COUNT, BUILTIN_NAMES as BUILTIN_MONSTER_NAMES,
+    CustomMonster, GRID as MONSTER_GRID, TRANSPARENT,
+};
 use crate::level::{
     self, Goal, Level, MAP_H, MAP_W, MonsterSpawn, T_DOOR_H, T_DOOR_V, T_FLOOR, T_KEY, T_POTION,
     T_SCROLL, T_SECRET_GATE, T_TELEPORTER,
@@ -96,6 +101,13 @@ pub struct Input {
     pub mouse_right: bool,
     /// Any mouse-button press edge, used to dismiss the splash/demo.
     pub mouse_pressed: bool,
+    /// Printable character typed in the monster designer's name field.
+    pub typed: Option<char>,
+    /// Backspace edge for the monster designer's name field.
+    pub backspace: bool,
+    /// Image file chosen with the designer's IMPORT button or dropped onto the
+    /// window. Converted into an editable sprite during the next update.
+    pub dropped_file: Option<PathBuf>,
     /// WASD camera movement in the editor, in virtual pixels per frame.
     pub editor_pan_x: f32,
     pub editor_pan_y: f32,
@@ -124,6 +136,9 @@ impl Input {
             || self.mouse_left
             || self.mouse_right
             || self.mouse_pressed
+            || self.typed.is_some()
+            || self.backspace
+            || self.dropped_file.is_some()
             || self.editor_pan_x != 0.0
             || self.editor_pan_y != 0.0
     }
@@ -138,6 +153,7 @@ pub enum Mode {
     Title,
     Config,
     Editor,
+    MonsterDesigner,
     Playing,
     LevelComplete,
     Dead,
@@ -152,6 +168,7 @@ pub enum TitleRow {
     Level,
     Config,
     Editor,
+    Monster,
     Start,
 }
 
@@ -186,14 +203,36 @@ pub const EDITOR_STEP: usize = 16;
 /// Compact settings rows and clickable brush palette. These live here so the
 /// renderer and the hit-test use the exact same geometry.
 pub const EDITOR_ROW_Y: f32 = 30.0;
-pub const EDITOR_ROW_STEP: f32 = 26.0;
+pub const EDITOR_ROW_STEP: f32 = 24.0;
 pub const EDITOR_PALETTE_X: f32 = 12.0;
-pub const EDITOR_PALETTE_Y: f32 = 140.0;
-pub const EDITOR_PALETTE_CELL: f32 = 18.0;
-pub const EDITOR_PALETTE_GAP: f32 = 3.0;
-pub const EDITOR_PALETTE_COLS: usize = 5;
-pub const EDITOR_BUTTON_Y: f32 = 234.0;
-pub const EDITOR_BUTTON_STEP: f32 = 26.0;
+pub const EDITOR_PALETTE_Y: f32 = 132.0;
+pub const EDITOR_PALETTE_CELL: f32 = 14.0;
+pub const EDITOR_PALETTE_GAP: f32 = 2.0;
+pub const EDITOR_PALETTE_COLS: usize = 6;
+pub const EDITOR_BUTTON_Y: f32 = 244.0;
+pub const EDITOR_BUTTON_STEP: f32 = 24.0;
+
+/// Monster designer layout. Shared by rendering and click hit-tests.
+pub const DESIGNER_CANVAS_X: f32 = 16.0;
+pub const DESIGNER_CANVAS_Y: f32 = 52.0;
+pub const DESIGNER_PIXEL: f32 = 18.0;
+pub const DESIGNER_PANEL_X: f32 = 320.0;
+pub const DESIGNER_PANEL_W: f32 = 304.0;
+pub const DESIGNER_PALETTE_X: f32 = 336.0;
+pub const DESIGNER_PALETTE_Y: f32 = 104.0;
+pub const DESIGNER_PALETTE_CELL: f32 = 18.0;
+pub const DESIGNER_PALETTE_GAP: f32 = 4.0;
+pub const DESIGNER_PALETTE_COLS: usize = 6;
+/// Original-monster and saved-monster thumbnails. Clicking one copies it into
+/// a new work-in-progress monster, so the template itself is never edited.
+pub const DESIGNER_TEMPLATE_X: f32 = 478.0;
+pub const DESIGNER_TEMPLATE_Y: f32 = 216.0;
+pub const DESIGNER_TEMPLATE_CELL: f32 = 12.0;
+pub const DESIGNER_TEMPLATE_GAP: f32 = 2.0;
+pub const DESIGNER_TEMPLATE_COLS: usize = 8;
+pub const DESIGNER_TEMPLATE_ROWS: usize = 3;
+pub const DESIGNER_BUTTON_Y: f32 = 272.0;
+pub const DESIGNER_BUTTON_STEP: f32 = 21.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditorSource {
@@ -211,6 +250,17 @@ pub enum EditorRow {
     Height,
     Save,
     Play,
+    Back,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DesignerAction {
+    Name,
+    Base,
+    Save,
+    Clear,
+    Load,
+    Image,
     Back,
 }
 
@@ -236,9 +286,14 @@ pub enum EditorBrush {
     Turbogre,
     GunNorth,
     GunWest,
+    /// A player-drawn monster: palette index and original behaviour kind.
+    Custom {
+        index: u8,
+        base: u8,
+    },
 }
 
-/// Every selectable editor brush, in left/right cycling order.
+/// Built-in editor brushes. Custom monsters follow these in the palette.
 pub const EDITOR_BRUSHES: &[EditorBrush] = &[
     EditorBrush::Floor,
     EditorBrush::Wall,
@@ -275,7 +330,7 @@ pub fn editor_palette_cell(index: usize) -> (f32, f32) {
 
 /// Hit-test the clickable brush grid. Returns the brush index under a virtual
 /// screen position, or `None` outside the palette.
-pub fn editor_palette_index_at(x: f32, y: f32) -> Option<usize> {
+pub fn editor_palette_index_at(x: f32, y: f32, count: usize) -> Option<usize> {
     if x < EDITOR_PANEL_X || x >= VIRTUAL_W {
         return None;
     }
@@ -287,7 +342,7 @@ pub fn editor_palette_index_at(x: f32, y: f32) -> Option<usize> {
     }
     let col = (local_x / stride) as usize;
     let row = (local_y / stride) as usize;
-    if col >= EDITOR_PALETTE_COLS || row * EDITOR_PALETTE_COLS + col >= EDITOR_BRUSHES.len() {
+    if col >= EDITOR_PALETTE_COLS || row * EDITOR_PALETTE_COLS + col >= count {
         return None;
     }
     // Ignore the three-pixel gutter between icons.
@@ -324,6 +379,132 @@ pub fn editor_panel_row_at(x: f32, y: f32) -> Option<EditorRow> {
     None
 }
 
+/// Short behaviour label shown in the monster designer.
+pub fn monster_behavior_name(kind: u8) -> &'static str {
+    BUILTIN_MONSTER_NAMES
+        .get(kind as usize)
+        .copied()
+        .unwrap_or("GOBLIN")
+}
+
+/// Built-in brushes plus every loaded custom monster.
+pub fn editor_brush_count(custom_count: usize) -> usize {
+    EDITOR_BRUSHES.len() + custom_count.min(custom_monster::MAX)
+}
+
+/// Resolve a palette slot to a brush. Slots beyond the built-ins are custom
+/// monsters, with their original behaviour kind copied into the brush.
+pub fn editor_brush_at(custom: &[CustomMonster], index: usize) -> Option<EditorBrush> {
+    if index < EDITOR_BRUSHES.len() {
+        return Some(EDITOR_BRUSHES[index]);
+    }
+    let custom_index = index - EDITOR_BRUSHES.len();
+    custom.get(custom_index).map(|m| EditorBrush::Custom {
+        index: custom_index as u8,
+        base: m.base_kind,
+    })
+}
+
+/// Designer canvas pixel under a virtual position.
+pub fn designer_canvas_at(x: f32, y: f32) -> Option<(usize, usize)> {
+    let local_x = x - DESIGNER_CANVAS_X;
+    let local_y = y - DESIGNER_CANVAS_Y;
+    if local_x < 0.0 || local_y < 0.0 {
+        return None;
+    }
+    let px = (local_x / DESIGNER_PIXEL) as usize;
+    let py = (local_y / DESIGNER_PIXEL) as usize;
+    if px >= MONSTER_GRID || py >= MONSTER_GRID {
+        return None;
+    }
+    Some((px, py))
+}
+
+/// Designer palette swatch under a virtual position. `-1` is the eraser.
+pub fn designer_palette_at(x: f32, y: f32) -> Option<i8> {
+    let stride = DESIGNER_PALETTE_CELL + DESIGNER_PALETTE_GAP;
+    let local_x = x - DESIGNER_PALETTE_X;
+    let local_y = y - DESIGNER_PALETTE_Y;
+    if local_x < 0.0 || local_y < 0.0 {
+        return None;
+    }
+    let col = (local_x / stride) as usize;
+    let row = (local_y / stride) as usize;
+    let index = row * DESIGNER_PALETTE_COLS + col;
+    // Slot 0 is the eraser, then the 16 EGA colours.
+    if index > 16 || col >= DESIGNER_PALETTE_COLS {
+        return None;
+    }
+    if local_x % stride > DESIGNER_PALETTE_CELL || local_y % stride > DESIGNER_PALETTE_CELL {
+        return None;
+    }
+    Some(index as i8 - 1)
+}
+
+/// Top-left virtual position of a monster thumbnail.
+pub fn designer_template_cell(index: usize) -> (f32, f32) {
+    let stride = DESIGNER_TEMPLATE_CELL + DESIGNER_TEMPLATE_GAP;
+    (
+        DESIGNER_TEMPLATE_X + (index % DESIGNER_TEMPLATE_COLS) as f32 * stride,
+        DESIGNER_TEMPLATE_Y + (index / DESIGNER_TEMPLATE_COLS) as f32 * stride,
+    )
+}
+
+/// Number of designer thumbnails: originals first, then saved monsters.
+pub fn designer_template_count(custom_count: usize) -> usize {
+    BUILTIN_MONSTER_COUNT + custom_count.min(custom_monster::MAX)
+}
+
+/// Monster thumbnail under a virtual position.
+pub fn designer_template_at(x: f32, y: f32, count: usize) -> Option<usize> {
+    let stride = DESIGNER_TEMPLATE_CELL + DESIGNER_TEMPLATE_GAP;
+    let local_x = x - DESIGNER_TEMPLATE_X;
+    let local_y = y - DESIGNER_TEMPLATE_Y;
+    if local_x < 0.0 || local_y < 0.0 {
+        return None;
+    }
+    let col = (local_x / stride) as usize;
+    let row = (local_y / stride) as usize;
+    if col >= DESIGNER_TEMPLATE_COLS || row >= DESIGNER_TEMPLATE_ROWS {
+        return None;
+    }
+    if local_x % stride > DESIGNER_TEMPLATE_CELL || local_y % stride > DESIGNER_TEMPLATE_CELL {
+        return None;
+    }
+    let index = row * DESIGNER_TEMPLATE_COLS + col;
+    (index < count).then_some(index)
+}
+
+/// Designer action button under a virtual position.
+pub fn designer_action_at(x: f32, y: f32) -> Option<DesignerAction> {
+    if x < DESIGNER_PANEL_X || x >= VIRTUAL_W {
+        return None;
+    }
+    const TOP_ROWS: [DesignerAction; 2] = [DesignerAction::Name, DesignerAction::Base];
+    const BUTTONS: [DesignerAction; 5] = [
+        DesignerAction::Save,
+        DesignerAction::Clear,
+        DesignerAction::Load,
+        DesignerAction::Image,
+        DesignerAction::Back,
+    ];
+    // Name/base sit above the shared button stack; give them the same row
+    // height so the hit areas line up with the renderer.
+    for (i, action) in TOP_ROWS.iter().enumerate() {
+        let ry = 32.0 + i as f32 * 24.0;
+        if y >= ry - 4.0 && y <= ry + 18.0 {
+            return Some(*action);
+        }
+    }
+    for (i, action) in BUTTONS.iter().enumerate() {
+        let ry = DESIGNER_BUTTON_Y + i as f32 * DESIGNER_BUTTON_STEP;
+        if y >= ry - 4.0 && y <= ry + 18.0 {
+            return Some(*action);
+        }
+    }
+    None
+}
+
 impl EditorBrush {
     pub fn label(self) -> &'static str {
         match self {
@@ -347,10 +528,11 @@ impl EditorBrush {
             EditorBrush::Turbogre => "TURBOGRE",
             EditorBrush::GunNorth => "GUN N",
             EditorBrush::GunWest => "GUN W",
+            EditorBrush::Custom { .. } => "CUSTOM",
         }
     }
 
-    /// Monster brushes carry a spawn kind; terrain brushes do not.
+    /// Monster brushes carry a behaviour kind; terrain brushes do not.
     pub fn monster_kind(self) -> Option<u8> {
         match self {
             EditorBrush::Goblin => Some(0),
@@ -361,6 +543,15 @@ impl EditorBrush {
             EditorBrush::Turbogre => Some(5),
             EditorBrush::GunNorth => Some(6),
             EditorBrush::GunWest => Some(7),
+            EditorBrush::Custom { base, .. } => Some(base),
+            _ => None,
+        }
+    }
+
+    /// Runtime custom-monster index, if this is a player-drawn brush.
+    pub fn custom_index(self) -> Option<u8> {
+        match self {
+            EditorBrush::Custom { index, .. } => Some(index),
             _ => None,
         }
     }
@@ -432,10 +623,6 @@ impl EditorState {
         }
     }
 
-    pub fn brush(&self) -> EditorBrush {
-        EDITOR_BRUSHES[self.brush_index.min(EDITOR_BRUSHES.len() - 1)]
-    }
-
     pub fn focused_row(&self) -> EditorRow {
         Self::ROWS
             .iter()
@@ -467,6 +654,37 @@ impl EditorState {
             EditorSource::Original => level::LEVEL_COUNT,
             EditorSource::Watabou => level::watabou_level_count(),
             EditorSource::Custom => level::custom_level_count(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MonsterDesignerState {
+    pub monster: CustomMonster,
+    /// Selected palette entry: -1 is the eraser, 0..15 are EGA colours.
+    pub color: i8,
+    pub name_focus: bool,
+    pub hover: Option<(usize, usize)>,
+    /// `LOAD` button cursor into saved custom monsters.
+    pub load_index: usize,
+    /// Highlighted thumbnail in the combined original + saved template grid.
+    pub template_index: usize,
+    /// Set by the IMAGE button; the front end opens a native file dialog.
+    pub import_requested: bool,
+    pub message: String,
+}
+
+impl MonsterDesignerState {
+    fn new() -> MonsterDesignerState {
+        MonsterDesignerState {
+            monster: CustomMonster::blank("MONSTER"),
+            color: 14,
+            name_focus: true,
+            hover: None,
+            load_index: 0,
+            template_index: 0,
+            import_requested: false,
+            message: "PICK A TEMPLATE OR DRAW".to_string(),
         }
     }
 }
@@ -543,8 +761,11 @@ pub struct Monster {
     pub x: f32,
     pub y: f32,
     /// 0 goblin, 1 skeleton, 2 ogre, 3 gargoyle, 4 dragon, 5 turbogre,
-    /// 6 north gun, 7 west gun.
+    /// 6 north gun, 7 west gun. This is always the behaviour kind; custom
+    /// artwork is selected separately by `custom`.
     pub kind: u8,
+    /// Index into `Game::custom_monsters`, or `None` for original artwork.
+    pub custom: Option<u8>,
     pub hp: i32,
     pub max_hp: i32,
     pub damage: f32,
@@ -579,7 +800,13 @@ pub struct Monster {
 }
 
 impl Monster {
+    #[cfg(test)]
     fn new(kind: u8, x: f32, y: f32) -> Monster {
+        Self::with_custom(kind, x, y, None)
+    }
+
+    /// Same behaviour as `new`, but with a player-drawn sprite attached.
+    fn with_custom(kind: u8, x: f32, y: f32, custom: Option<u8>) -> Monster {
         // (hit points, action probability / 256, contact damage, points)
         let (hp, prob, damage, score) = match kind {
             0 => (1, 75, 1.0, 50),
@@ -605,6 +832,7 @@ impl Monster {
             x,
             y,
             kind,
+            custom,
             hp,
             max_hp: hp,
             damage,
@@ -697,6 +925,10 @@ pub struct Game {
     pub theme: PaintTheme,
     /// Full state of the level editor, kept separate from the running level.
     pub editor: EditorState,
+    /// Player-drawn monsters available as level-editor brushes.
+    pub custom_monsters: Vec<CustomMonster>,
+    /// Full state of the pixel-art monster designer.
+    pub designer: MonsterDesignerState,
     /// True while playtesting the editor's current level, so finishing it
     /// returns to the editor instead of advancing the bundled campaign.
     pub editor_test: bool,
@@ -1061,6 +1293,8 @@ impl Game {
             config_focus: ConfigRow::Paint,
             theme: PaintTheme::Catacomb,
             editor: EditorState::new(),
+            custom_monsters: custom_monster::load_custom_monsters(),
+            designer: MonsterDesignerState::new(),
             editor_test: false,
             watabou: false,
             total_time: 0.0,
@@ -1116,7 +1350,10 @@ impl Game {
             // are always sprite centres.
             .map(|m| {
                 let (cx, cy) = m.center();
-                Monster::new(m.kind, cx, cy)
+                let custom = m
+                    .custom
+                    .filter(|&i| (i as usize) < self.custom_monsters.len());
+                Monster::with_custom(m.kind, cx, cy, custom)
             })
             .collect();
         self.shots.clear();
@@ -1172,6 +1409,7 @@ impl Game {
         TitleRow::Level,
         TitleRow::Config,
         TitleRow::Editor,
+        TitleRow::Monster,
         TitleRow::Start,
     ];
 
@@ -1223,7 +1461,7 @@ impl Game {
                     .rem_euclid(self.level_count().max(1) as i32)
                     as usize;
             }
-            TitleRow::Config | TitleRow::Editor | TitleRow::Start => {}
+            TitleRow::Config | TitleRow::Editor | TitleRow::Monster | TitleRow::Start => {}
         }
     }
 
@@ -1257,6 +1495,43 @@ impl Game {
         self.editor_test = false;
         self.mode = Mode::Title;
         self.load_level_state(self.title_choice, true);
+    }
+
+    /// Open the pixel-art monster designer from the title menu.
+    pub fn open_designer(&mut self) {
+        self.splash = false;
+        self.mode = Mode::MonsterDesigner;
+        self.designer.name_focus = true;
+        self.designer.template_index = 0;
+        self.designer.import_requested = false;
+        self.designer.message = "PICK A TEMPLATE OR DRAW".to_string();
+    }
+
+    pub fn close_designer(&mut self) {
+        self.mode = Mode::Title;
+        self.designer.name_focus = false;
+    }
+
+    /// Number of selectable editor brushes, including custom monsters.
+    pub fn brush_count(&self) -> usize {
+        editor_brush_count(self.custom_monsters.len())
+    }
+
+    /// Brush at the current palette index.
+    pub fn editor_brush(&self) -> EditorBrush {
+        editor_brush_at(&self.custom_monsters, self.editor.brush_index).unwrap_or(EDITOR_BRUSHES[0])
+    }
+
+    /// Human-readable name for the selected brush, including custom monsters.
+    pub fn brush_label(&self) -> String {
+        match self.editor_brush() {
+            EditorBrush::Custom { index, .. } => self
+                .custom_monsters
+                .get(index as usize)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "CUSTOM".to_string()),
+            brush => brush.label().to_string(),
+        }
     }
 
     /// Width/height of the level currently being edited.
@@ -1314,7 +1589,7 @@ impl Game {
     }
 
     pub fn editor_select_brush(&mut self, index: usize) {
-        self.editor.brush_index = index.min(EDITOR_BRUSHES.len() - 1);
+        self.editor.brush_index = index.min(self.brush_count().saturating_sub(1));
     }
 
     fn editor_clamp_cam(&mut self) {
@@ -1397,6 +1672,7 @@ impl Game {
                 y: my,
                 kind,
                 centered: true,
+                custom: brush.custom_index(),
             };
             let (ox, oy) = monster.origin();
             let size = MonsterSpawn::size(kind) as f32;
@@ -1438,7 +1714,7 @@ impl Game {
     /// from the palette; settings rows cycle and action rows activate, so the
     /// whole panel can be driven with the mouse while arrows still work.
     fn editor_click(&mut self, x: f32, y: f32) {
-        if let Some(index) = editor_palette_index_at(x, y) {
+        if let Some(index) = editor_palette_index_at(x, y, self.brush_count()) {
             self.editor_select_brush(index);
             return;
         }
@@ -1460,13 +1736,222 @@ impl Game {
         self.editor.cam.1 += input.editor_pan_y * 420.0 * dt;
         self.editor_clamp_cam();
         let hover = self.editor_hovered_tile(input);
-        let brush = self.editor.brush();
+        let brush = self.editor_brush();
         if let Some((x, y)) = hover {
             if input.mouse_left {
                 self.editor_apply_brush(x, y, brush);
             }
             if input.mouse_right {
                 self.editor_erase(x, y);
+            }
+        }
+    }
+
+    // -- monster designer ----------------------------------------------------
+
+    fn designer_paint(&mut self, x: usize, y: usize, color: i8) {
+        if self.designer.monster.get(x, y) == color {
+            return;
+        }
+        self.designer.monster.set(x, y, color);
+        self.designer.name_focus = false;
+        self.designer.message = if color == TRANSPARENT {
+            format!("ERASED {x},{y}")
+        } else {
+            format!("COLOR {} AT {x},{y}", color + 1)
+        };
+    }
+
+    fn designer_type_name(&mut self, input: &Input) {
+        if !self.designer.name_focus {
+            return;
+        }
+        if let Some(ch) = input.typed {
+            let ch = ch.to_ascii_uppercase();
+            if (ch.is_ascii_alphanumeric() || ch == ' ' || ch == '_' || ch == '-')
+                && self.designer.monster.name.chars().count() < 20
+            {
+                self.designer.monster.name.push(ch);
+            }
+        }
+        if input.backspace {
+            self.designer.monster.name.pop();
+        }
+    }
+
+    fn designer_adjust_color(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let index = (self.designer.color + 1).rem_euclid(17) as i32;
+        let next = (index + delta).rem_euclid(17) as usize;
+        self.designer.color = next as i8 - 1;
+    }
+
+    fn designer_save(&mut self) {
+        if self.designer.monster.name.trim().is_empty() {
+            self.designer.monster.name = "MONSTER".to_string();
+        }
+        if !self.designer.monster.any_pixels() {
+            self.designer.message = "DRAW SOMETHING FIRST".to_string();
+            return;
+        }
+        match custom_monster::save_custom_monster(&self.designer.monster) {
+            Ok(path) => {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("MONSTER")
+                    .to_string();
+                self.custom_monsters = custom_monster::load_custom_monsters();
+                let custom_index = self.custom_monsters.len().saturating_sub(1);
+                self.designer.load_index = custom_index;
+                self.designer.template_index = BUILTIN_MONSTER_COUNT + custom_index;
+                self.designer.name_focus = false;
+                self.designer.message = format!("SAVED {stem}");
+            }
+            Err(e) => self.designer.message = e.to_uppercase(),
+        }
+    }
+
+    fn designer_clear(&mut self) {
+        for y in 0..MONSTER_GRID {
+            for x in 0..MONSTER_GRID {
+                self.designer.monster.set(x, y, TRANSPARENT);
+            }
+        }
+        self.designer.message = "CANVAS CLEARED".to_string();
+    }
+
+    fn designer_load(&mut self) {
+        if self.custom_monsters.is_empty() {
+            self.designer.message = "NO SAVED MONSTERS".to_string();
+            return;
+        }
+        let index = self.designer.load_index % self.custom_monsters.len();
+        let loaded = self.custom_monsters[index].clone();
+        self.designer.load_index = (index + 1) % self.custom_monsters.len();
+        self.designer.template_index = BUILTIN_MONSTER_COUNT + index;
+        self.designer.name_focus = false;
+        self.designer.message = format!("LOADED {}", loaded.name);
+        self.designer.monster = loaded;
+    }
+
+    /// A template click is an explicit "make another one like this": copy the
+    /// artwork and behaviour, but give it a fresh name so SAVE creates a new
+    /// file instead of colliding with the source. Original game monsters occupy
+    /// the first [`BUILTIN_MONSTER_COUNT`] slots; saved monsters follow them.
+    fn designer_use_template(&mut self, index: usize) {
+        let source = if index < BUILTIN_MONSTER_COUNT {
+            custom_monster::builtin_monsters().get(index).cloned()
+        } else {
+            self.custom_monsters
+                .get(index - BUILTIN_MONSTER_COUNT)
+                .cloned()
+        };
+        let Some(source) = source else {
+            return;
+        };
+        let mut monster = source.clone();
+        let suffix = "_COPY";
+        let keep = 20usize.saturating_sub(suffix.len());
+        let short_name: String = source.name.chars().take(keep).collect();
+        monster.name = format!("{short_name}{suffix}");
+        self.designer.monster = monster;
+        if index >= BUILTIN_MONSTER_COUNT {
+            self.designer.load_index = index - BUILTIN_MONSTER_COUNT;
+        }
+        self.designer.template_index = index;
+        self.designer.name_focus = false;
+        self.designer.message = format!("COPIED {}", source.name);
+    }
+
+    fn designer_import_image(&mut self, path: &Path) {
+        match custom_monster::monster_from_image(path) {
+            Ok(monster) => {
+                self.designer.message = format!("IMPORTED {}", monster.name);
+                self.designer.monster = monster;
+                self.designer.name_focus = false;
+            }
+            Err(e) => self.designer.message = e.to_uppercase(),
+        }
+    }
+
+    fn designer_activate(&mut self, action: DesignerAction) {
+        match action {
+            DesignerAction::Name => {
+                self.designer.name_focus = true;
+                self.designer.message = "TYPE A NAME / ENTER SAVES".to_string();
+            }
+            DesignerAction::Base => {
+                let kind = (self.designer.monster.base_kind as u32 + 1) % 8;
+                self.designer.monster.base_kind = kind as u8;
+                self.designer.message = format!("BEHAVIOR {}", monster_behavior_name(kind as u8));
+            }
+            DesignerAction::Save => self.designer_save(),
+            DesignerAction::Clear => self.designer_clear(),
+            DesignerAction::Load => self.designer_load(),
+            DesignerAction::Image => {
+                self.designer.import_requested = true;
+                self.designer.message = "CHOOSE AN IMAGE FILE".to_string();
+            }
+            DesignerAction::Back => self.close_designer(),
+        }
+    }
+
+    fn designer_update(&mut self, input: &Input) {
+        if let Some(path) = &input.dropped_file {
+            self.designer_import_image(path);
+        }
+        // Keyboard shortcuts mirror the on-screen buttons; the name box owns
+        // printable characters while it is focused.
+        if input.menu_delta != 0 {
+            self.designer_adjust_color(input.menu_delta);
+        }
+        if input.menu_up {
+            self.designer_adjust_color(-(DESIGNER_PALETTE_COLS as i32));
+        }
+        if input.menu_down {
+            self.designer_adjust_color(DESIGNER_PALETTE_COLS as i32);
+        }
+        self.designer_type_name(input);
+        if input.start_pressed {
+            self.designer_save();
+        }
+
+        let Some((x, y)) = input.mouse_pos else {
+            self.designer.hover = None;
+            return;
+        };
+        if let Some((px, py)) = designer_canvas_at(x, y) {
+            self.designer.hover = Some((px, py));
+            if input.mouse_left {
+                self.designer_paint(px, py, self.designer.color);
+            }
+            if input.mouse_right {
+                self.designer_paint(px, py, TRANSPARENT);
+            }
+            return;
+        }
+        self.designer.hover = None;
+        if input.mouse_pressed && input.mouse_left {
+            if let Some(color) = designer_palette_at(x, y) {
+                self.designer.color = color;
+                self.designer.name_focus = false;
+                self.designer.message = if color == TRANSPARENT {
+                    "ERASER SELECTED".to_string()
+                } else {
+                    format!("COLOR {} SELECTED", color + 1)
+                };
+                return;
+            }
+            let template_count = designer_template_count(self.custom_monsters.len());
+            if let Some(index) = designer_template_at(x, y, template_count) {
+                self.designer_use_template(index);
+                return;
+            }
+            if let Some(action) = designer_action_at(x, y) {
+                self.designer_activate(action);
             }
         }
     }
@@ -1674,6 +2159,9 @@ impl Game {
             mouse_left: false,
             mouse_right: false,
             mouse_pressed: false,
+            typed: None,
+            backspace: false,
+            dropped_file: None,
             editor_pan_x: 0.0,
             editor_pan_y: 0.0,
         }
@@ -1739,6 +2227,7 @@ impl Game {
             match self.mode {
                 Mode::Config => self.close_config(),
                 Mode::Editor => self.close_editor(),
+                Mode::MonsterDesigner => self.close_designer(),
                 Mode::Playing | Mode::LevelComplete | Mode::Dead if self.editor_test => {
                     self.editor_test = false;
                     self.mode = Mode::Editor;
@@ -1782,6 +2271,7 @@ impl Game {
                     match self.title_focus_row() {
                         TitleRow::Config => self.open_config(),
                         TitleRow::Editor => self.open_editor(),
+                        TitleRow::Monster => self.open_designer(),
                         _ => {
                             let lv = self.title_choice;
                             self.start_new_game(lv);
@@ -1830,6 +2320,9 @@ impl Game {
                     self.editor_activate_focus();
                 }
                 self.editor_update(dt, input);
+            }
+            Mode::MonsterDesigner => {
+                self.designer_update(input);
             }
             Mode::Playing => {
                 self.total_time += dt;
@@ -3279,7 +3772,7 @@ mod tests {
     fn title_focus_navigates_rows_and_changes_the_selected_value() {
         let mut g = Game::new();
         assert_eq!(g.title_focus_row(), TitleRow::Mode);
-        assert_eq!(g.title_rows().len(), 5);
+        assert_eq!(g.title_rows().len(), 6);
 
         step(
             &mut g,
@@ -3311,7 +3804,7 @@ mod tests {
 
         step(
             &mut g,
-            4,
+            5,
             &Input {
                 menu_down: true,
                 ..Default::default()
@@ -3332,7 +3825,7 @@ mod tests {
             },
         );
         assert!(g.watabou);
-        assert_eq!(g.title_rows().len(), 5, "seed and size rows were removed");
+        assert_eq!(g.title_rows().len(), 6, "seed and size rows were removed");
 
         step(
             &mut g,
@@ -3438,10 +3931,11 @@ mod tests {
                 TitleRow::Level,
                 TitleRow::Config,
                 TitleRow::Editor,
+                TitleRow::Monster,
                 TitleRow::Start
             ]
         );
-        assert_eq!(g.title_rows().len(), 5);
+        assert_eq!(g.title_rows().len(), 6);
     }
 
     #[test]
@@ -3622,9 +4116,299 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(g.editor.brush(), EditorBrush::Goblin);
+        assert_eq!(g.editor_brush(), EditorBrush::Goblin);
         assert_eq!(g.editor.hover, None);
         assert!(!g.editor.dirty, "palette clicks must not edit tiles");
+    }
+
+    #[test]
+    fn title_menu_opens_the_monster_designer() {
+        let mut g = Game::new();
+        step(
+            &mut g,
+            4,
+            &Input {
+                menu_down: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.title_focus_row(), TitleRow::Monster);
+        step(
+            &mut g,
+            1,
+            &Input {
+                start_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::MonsterDesigner);
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn designer_draws_erases_and_clicks_controls() {
+        let mut g = Game::new();
+        g.open_designer();
+        assert_eq!(g.mode, Mode::MonsterDesigner);
+        assert_eq!(g.designer.color, 14);
+
+        let pixel = (
+            DESIGNER_CANVAS_X + 2.5 * DESIGNER_PIXEL,
+            DESIGNER_CANVAS_Y + 3.5 * DESIGNER_PIXEL,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pixel),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.hover, Some((2, 3)));
+        assert_eq!(g.designer.monster.get(2, 3), 14);
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pixel),
+                mouse_right: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            g.designer.monster.get(2, 3),
+            TRANSPARENT,
+            "right drag erases"
+        );
+
+        let eraser = (
+            DESIGNER_PALETTE_X + DESIGNER_PALETTE_CELL * 0.5,
+            DESIGNER_PALETTE_Y + DESIGNER_PALETTE_CELL * 0.5,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(eraser),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.color, TRANSPARENT);
+        let white_index = 16usize;
+        let stride = DESIGNER_PALETTE_CELL + DESIGNER_PALETTE_GAP;
+        let white = (
+            DESIGNER_PALETTE_X
+                + (white_index % DESIGNER_PALETTE_COLS) as f32 * stride
+                + DESIGNER_PALETTE_CELL * 0.5,
+            DESIGNER_PALETTE_Y
+                + (white_index / DESIGNER_PALETTE_COLS) as f32 * stride
+                + DESIGNER_PALETTE_CELL * 0.5,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(white),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.color, 15);
+
+        let name_row = (DESIGNER_PANEL_X + 20.0, 40.0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(name_row),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.designer.name_focus);
+        g.designer.monster.name.clear();
+        step(
+            &mut g,
+            1,
+            &Input {
+                typed: Some('g'),
+                ..Default::default()
+            },
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                typed: Some('h'),
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.name, "GH");
+        step(
+            &mut g,
+            1,
+            &Input {
+                backspace: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.name, "G");
+
+        let base_row = (DESIGNER_PANEL_X + 20.0, 64.0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(base_row),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.base_kind, 1);
+
+        // Draw a pixel again so CLEAR has something to remove.
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pixel),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.get(2, 3), 15);
+        let clear = (
+            DESIGNER_PANEL_X + 20.0,
+            DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP + 8.0,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(clear),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.designer.monster.any_pixels());
+    }
+
+    #[test]
+    fn saved_designer_monster_becomes_an_editor_brush() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "DESIGNER_TEST_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+
+        let mut g = Game::new();
+        g.open_designer();
+        g.designer.monster.name = name.clone();
+        g.designer.monster.base_kind = 4;
+        g.designer.monster.set(8, 8, 15);
+        step(
+            &mut g,
+            1,
+            &Input {
+                start_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            g.mode,
+            Mode::MonsterDesigner,
+            "saving stays in the designer"
+        );
+        let index = g
+            .custom_monsters
+            .iter()
+            .position(|m| m.name == name)
+            .expect("saved monster was not reloaded");
+        let saved_path = custom_monster::custom_monster_files()
+            .into_iter()
+            .find(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| CustomMonster::from_json(&bytes).ok())
+                    .is_some_and(|m| m.name == name)
+            })
+            .expect("saved monster file was not found");
+
+        assert_eq!(
+            g.brush_count(),
+            EDITOR_BRUSHES.len() + g.custom_monsters.len()
+        );
+        let last = editor_palette_cell(g.brush_count() - 1);
+        assert_eq!(
+            editor_palette_index_at(last.0 + 7.0, last.1 + 7.0, g.brush_count()),
+            Some(g.brush_count() - 1)
+        );
+
+        g.open_editor();
+        g.editor_select_brush(EDITOR_BRUSHES.len() + index);
+        let pos = (10.0 * TILE_PX + 8.0, EDITOR_TOP + 10.0 * TILE_PX + 8.0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pos),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        let spawn = g.level.monsters[0];
+        assert_eq!(spawn.kind, 4, "the custom brush keeps its behaviour");
+        assert_eq!(spawn.custom, Some(index as u8));
+
+        g.editor_play();
+        assert!(
+            g.monsters
+                .iter()
+                .any(|m| m.kind == 4 && m.custom == Some(index as u8)),
+            "playtesting must load the custom artwork"
+        );
+
+        g.open_designer();
+        g.designer.monster = CustomMonster::blank("OTHER");
+        g.designer.load_index = index;
+        let load = (
+            DESIGNER_PANEL_X + 20.0,
+            DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 2.0 + 8.0,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(load),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.name, name);
+        assert_eq!(g.designer.monster.base_kind, 4);
+        assert_eq!(g.designer.monster.get(8, 8), 15);
+        assert_eq!(g.designer.template_index, BUILTIN_MONSTER_COUNT + index);
+
+        let _ = std::fs::remove_file(saved_path);
     }
 
     #[test]
@@ -4614,5 +5398,121 @@ mod tests {
         g.stop_attract();
         assert!(!g.attract);
         assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn designer_builtin_template_click_copies_original_artwork() {
+        let mut g = Game::new();
+        g.open_designer();
+
+        let (tx, ty) = designer_template_cell(0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((tx + 6.0, ty + 6.0)),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+
+        let original = &custom_monster::builtin_monsters()[0];
+        assert_eq!(g.designer.monster.name, "GOBLIN_COPY");
+        assert_eq!(g.designer.monster.base_kind, 0);
+        assert_eq!(
+            g.designer.monster.pixels.as_slice(),
+            original.pixels.as_slice()
+        );
+        assert!(g.designer.monster.any_pixels());
+        assert_eq!(g.designer.template_index, 0);
+        assert_eq!(original.name, "GOBLIN", "template is read-only");
+    }
+
+    #[test]
+    fn designer_saved_template_click_copies_without_touching_the_source() {
+        let mut g = Game::new();
+        g.open_designer();
+        let mut source = CustomMonster::blank("SOURCE");
+        source.base_kind = 5;
+        source.set(3, 4, 12);
+        g.custom_monsters = vec![source.clone()];
+
+        let slot = BUILTIN_MONSTER_COUNT;
+        let (tx, ty) = designer_template_cell(slot);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((tx + 6.0, ty + 6.0)),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.name, "SOURCE_COPY");
+        assert_eq!(g.designer.monster.base_kind, 5);
+        assert_eq!(g.designer.monster.get(3, 4), 12);
+        assert_eq!(g.custom_monsters[0].name, "SOURCE", "template is read-only");
+        assert_eq!(g.designer.load_index, 0);
+        assert_eq!(g.designer.template_index, slot);
+    }
+
+    #[test]
+    fn designer_image_button_requests_a_file_dialog() {
+        let mut g = Game::new();
+        g.open_designer();
+        let image = (
+            DESIGNER_PANEL_X + 20.0,
+            DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 3.0 + 8.0,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(image),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.designer.import_requested);
+        assert_eq!(g.designer.message, "CHOOSE AN IMAGE FILE");
+    }
+
+    #[test]
+    fn dropped_image_becomes_an_editable_monster() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "CATACOMB_DROP_{}_{}.ppm",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut data = b"P6\n16 16\n255\n".to_vec();
+        for y in 0..16 {
+            for x in 0..16 {
+                let corner = matches!((x, y), (0, 0) | (15, 0) | (0, 15) | (15, 15));
+                let color = if corner { [0, 0, 0] } else { [255, 255, 255] };
+                data.extend_from_slice(&color);
+            }
+        }
+        std::fs::write(&path, data).unwrap();
+
+        let mut g = Game::new();
+        g.open_designer();
+        let dropped = Input {
+            dropped_file: Some(path.clone()),
+            ..Default::default()
+        };
+        assert!(dropped.any_pressed(), "drop counts as real input");
+        step(&mut g, 1, &dropped);
+        assert_eq!(g.designer.monster.get(8, 8), 15);
+        assert!(
+            g.designer.message.starts_with("IMPORTED"),
+            "unexpected message: {}",
+            g.designer.message
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
