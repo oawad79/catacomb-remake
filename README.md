@@ -48,6 +48,13 @@ only when its pool is empty.
 | Up / Down (config) | Select `PAINT` or `BACK` |
 | Left / Right / Fire (config) | Toggle paint, or return from `BACK` |
 | Esc (config) | Return to the main menu |
+| Up / Down (editor) | Move through the compact right-side settings panel |
+| Left / Right (editor) | Change the focused source, template or size value |
+| Enter / Fire (editor) | Activate the focused row (`SAVE`, `PLAY`, `BACK`) |
+| Mouse click (editor panel) | Pick a brush from the palette or click a settings/action row |
+| Mouse left / right (editor canvas) | Paint the selected brush / erase the tile and its objects |
+| WASD (editor) | Pan the level canvas |
+| Esc (editor / playtest) | Close the editor / return from a test run |
 
 An interactive launch opens on an animated splash screen made from the game's
 own EGA stone and sprites. Press any key or click a mouse button to dismiss it;
@@ -68,11 +75,31 @@ of the 500+ fetched dungeons directly, so the number can reach `519` or more.
 Every Watabou dungeon uses Large density, and its contents are deterministic:
 no seed or size field is shown. Select CONFIG and press Fire or Enter to open
 the paint settings: `PAINT` toggles between `CATACOMB` (the original stone
-catacomb) and `FOREST` (the supplied pixel-art spruce stands on woodland ground,
-with grass and splintered underbrush instead of stone walls), and `BACK` returns
+catacomb) and `FOREST` (one supplied pixel-art spruce stands over the woodland
+floor; its gaps show grass and underbrush instead of stone walls), and `BACK`
+returns
 here. Paint is cosmetic only: level layouts,
 collision, spawning and gameplay never change. Esc also returns here from
 configuration. Select START and press Fire or Enter to begin.
+
+Select EDITOR and press Fire or Enter to open the level editor. The compact
+settings panel is on the right, with its rows stacked vertically in the same
+order as Up/Down navigation: SOURCE, LEVEL, WIDTH, HEIGHT, SAVE, PLAY and BACK.
+Each row shows its label above its value so long names never overlap. Brushes
+are chosen from the clickable palette below those rows; arrow keys no longer
+cycle them. It starts from a blank 64x64 level; the NEW source grows or shrinks
+the width and height in 16-tile steps up to 256. The SOURCE row also loads copies
+of an ORIGINAL level, a WATABOU dungeon or a previously saved CUSTOM level.
+Bundled assets are never written to: they are decoded into an owned in-memory
+level, and SAVE always writes a fresh file under `assets/custom/`. Mouse-left on
+the canvas paints the selected brush (floor, walls, items, player start, goal
+tiles or any of the eight monster kinds). Monsters are placed by their visible
+centre: clicking a tile puts the creature's sprite there even when its original
+spawn token has to start several tiles up and left to hold a large footprint;
+mouse-right erases the tile together with any monster or goal on it. WASD pans
+large maps, and PLAY runs the current level without advancing the campaign. Esc
+returns from a test run to the editor,
+and Esc in the editor returns to this menu.
 Pressing Esc during a run pauses the game and asks `RETURN TO MAIN MENU?`; Enter or
 Fire confirms and returns here, Esc cancels. On the main menu Esc returns to the
 splash. On the splash Esc asks `EXIT THE GAME?`; Enter or Fire closes the window,
@@ -165,27 +192,35 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 - The 18 original PC-speaker effects, exported from `SOUNDS.CAT` into
   `assets/audio/sounds.json` and synthesised as square waves with the same
   priorities and timing. Set `CATACOMB_MUTE=1` to silence them.
+- An in-game level editor with a selectable 16..256 tile size (in 16-tile steps),
+  mouse painting and erasing, all eight monster spawn brushes, player-start and
+  goal placement, and templates cloned from original, Watabou or saved custom
+  levels. Original and Watabou asset files are read-only; saves go to
+  `assets/custom/NAME.json` and never overwrite an existing file (`NAME_2.json`,
+  `NAME_3.json`, …). Custom levels use a version-2 JSON format that stores the
+  tile bounds, player start, goals, monsters and cell scale.
 
 ## Project layout
 
 | Path | Contents |
 | --- | --- |
-| `src/level.rs` | Original JSON grid loader, Watabou scaling/rasterisation, tile predicates, goal/monster parsing |
-| `src/game.rs` | Simulation: movement, monsters, shots, spells, progression |
+| `src/level.rs` | Original JSON grid loader, Watabou scaling/rasterisation, tile predicates, goal/monster parsing, editor JSON and custom-level files |
+| `src/game.rs` | Simulation, progression, title/config screens and level-editor state |
 | `src/audio.rs` | `sounds.json` loader and PC-speaker mixer (`cpal`) |
-| `src/render.rs` | Virtual-resolution quad builder and all screen drawing |
+| `src/render.rs` | Virtual-resolution quad builder, screen drawing and editor canvas/settings panel |
 | `src/art.rs` | Procedural EGA tiles, sprites and font atlas |
 | `src/player_art.rs` | Original player sprite frames lifted from `CATACOMB.EXE` |
 | `src/shot_art.rs` | Original small/big fireball frames from `CATACOMB.EXE` |
 | `src/monster_art.rs` | Original monster frames (all eight kinds) from `CATACOMB.EXE` |
 | `src/gfx.rs` | Vulkan instance/device/swapchain/pipeline and GPU readback |
-| `src/main.rs` | winit event loop, key mapping, attract-mode timer |
+| `src/main.rs` | winit event loop, key/mouse mapping, attract-mode timer |
 | `tools/fetch_watabou_dungeons.mjs` | Playwright build-time fetcher/deduplicator for Watabou JSON exports |
 | `tools/export_original_levels.py` | Converts the shareware `LEVEL*.CAT` files into decoded level JSON |
 | `tools/export_sounds.py` | Converts the original `SOUNDS.CAT` SPK table into decoded sound JSON |
 | `assets/original/` | Ten `levelN.json` grids with the original 64x64 tile ids |
 | `assets/audio/` | `sounds.json` with the 18 decoded PC-speaker effects |
 | `assets/watabou/` | 500+ unique `dungeon_<seed>.json` files plus a geometry-hash manifest |
+| `assets/custom/` | Runtime home for editor saves (created on first save) |
 | `build.rs` | Embeds both JSON asset sets into the binary at compile time |
 | `tools/` | Python analysis helpers for the original level data |
 

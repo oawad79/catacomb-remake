@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey, PhysicalKey};
@@ -35,6 +35,13 @@ struct Held {
     potion: bool,
     bolt: bool,
     nuke: bool,
+    /// Editor camera panning (WASD). Arrow keys stay reserved for menus.
+    pan_left: bool,
+    pan_right: bool,
+    pan_up: bool,
+    pan_down: bool,
+    mouse_left: bool,
+    mouse_right: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +53,7 @@ struct Edges {
     down: bool,
     left: bool,
     right: bool,
+    mouse_pressed: bool,
 }
 
 /// Any real input counts as "touching" the title screen. This must include
@@ -74,6 +82,22 @@ struct State {
     /// Seconds spent idle on the title screen; starts the attract demo.
     idle: f32,
     frame_no: u32,
+    /// Last cursor position in physical window pixels, if inside the window.
+    /// Keeping the raw position lets the frame remap it with the current
+    /// swapchain extent, so a resize/F11 toggle cannot desync clicks from tiles.
+    cursor: Option<PhysicalPosition<f64>>,
+}
+
+/// Convert a physical window pixel position to the virtual 640x400 space the
+/// renderer draws in. `Gfx` stretches the layout independently over the
+/// swapchain, so the inverse is two scale factors. The mapping is done at frame
+/// time with the *current* extent, not when the event arrives.
+fn virtual_cursor(position: PhysicalPosition<f64>, extent: (u32, u32)) -> (f32, f32) {
+    let (w, h) = extent;
+    (
+        position.x as f32 / w.max(1) as f32 * game::VIRTUAL_W,
+        position.y as f32 / h.max(1) as f32 * game::VIRTUAL_H,
+    )
 }
 
 impl State {
@@ -178,6 +202,7 @@ impl State {
             demo,
             idle: 0.0,
             frame_no: 0,
+            cursor: None,
         }
     }
 
@@ -253,6 +278,12 @@ impl State {
                     self.edges.start = true;
                 }
             }
+            // Editor panning. These deliberately do not set menu edges, so
+            // arrows can still navigate editor rows while WASD moves the view.
+            K::KeyA => self.held.pan_left = pressed,
+            K::KeyD => self.held.pan_right = pressed,
+            K::KeyW => self.held.pan_up = pressed,
+            K::KeyS => self.held.pan_down = pressed,
             _ => {}
         }
     }
@@ -292,6 +323,12 @@ impl State {
             menu_toggle: false,
             menu_delta: 0,
             escape_pressed: false,
+            mouse_pos: None,
+            mouse_left: false,
+            mouse_right: false,
+            mouse_pressed: false,
+            editor_pan_x: 0.0,
+            editor_pan_y: 0.0,
         }
     }
 
@@ -311,6 +348,7 @@ impl State {
         let menu_down = std::mem::take(&mut self.edges.down);
         let menu_left = std::mem::take(&mut self.edges.left);
         let menu_right = std::mem::take(&mut self.edges.right);
+        let mouse_pressed = std::mem::take(&mut self.edges.mouse_pressed);
         let input = game::Input {
             up: self.held.up,
             down: self.held.down,
@@ -328,6 +366,14 @@ impl State {
             menu_toggle: menu_left || menu_right,
             menu_delta: menu_right as i32 - menu_left as i32,
             escape_pressed,
+            mouse_pos: self
+                .cursor
+                .map(|position| virtual_cursor(position, self.gfx.extent())),
+            mouse_left: self.held.mouse_left,
+            mouse_right: self.held.mouse_right,
+            mouse_pressed,
+            editor_pan_x: self.held.pan_right as i32 as f32 - self.held.pan_left as i32 as f32,
+            editor_pan_y: self.held.pan_down as i32 as f32 - self.held.pan_up as i32 as f32,
         };
         // Record activity before any scripted demo input replaces the real
         // keyboard state, otherwise the demo would keep its own idle timer
@@ -480,6 +526,12 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => state.gfx.resize(size.width, size.height),
             WindowEvent::KeyboardInput { event, .. } => state.on_key(&event, event_loop),
+            WindowEvent::CursorMoved { position, .. } => {
+                state.cursor = Some(position);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                state.cursor = None;
+            }
             WindowEvent::MouseInput {
                 state: button_state,
                 button,
@@ -487,9 +539,17 @@ impl ApplicationHandler for App {
             } => {
                 if matches!(button, MouseButton::Left | MouseButton::Right) {
                     let pressed = button_state == ElementState::Pressed;
-                    state.held.fire = pressed;
+                    if button == MouseButton::Left {
+                        state.held.mouse_left = pressed;
+                    } else {
+                        state.held.mouse_right = pressed;
+                    }
+                    // Keep the existing click-to-Fire behaviour everywhere
+                    // outside the editor; in the editor mouse clicks paint.
+                    state.held.fire = state.held.mouse_left || state.held.mouse_right;
                     if pressed {
                         state.edges.fire = true;
+                        state.edges.mouse_pressed = true;
                     }
                 }
             }
@@ -520,7 +580,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_configuration_inputs_count_as_activity() {
+    fn configuration_and_editor_inputs_count_as_activity() {
         assert!(!input_activity(&game::Input::default()));
 
         let active = [
@@ -548,9 +608,48 @@ mod tests {
                 start_pressed: true,
                 ..Default::default()
             },
+            game::Input {
+                mouse_left: true,
+                ..Default::default()
+            },
+            game::Input {
+                mouse_right: true,
+                ..Default::default()
+            },
+            game::Input {
+                mouse_pressed: true,
+                ..Default::default()
+            },
+            game::Input {
+                editor_pan_x: 1.0,
+                ..Default::default()
+            },
+            game::Input {
+                editor_pan_y: -1.0,
+                ..Default::default()
+            },
         ];
         for (i, input) in active.iter().enumerate() {
             assert!(input_activity(input), "configuration input {i} was ignored");
         }
+    }
+
+    #[test]
+    fn pointer_virtual_coordinate_maps_physical_pixels() {
+        // A 1280x800 window and a 125%-scaled 1600x1000 window point at the
+        // same virtual pixel. The frame uses the live swapchain extent, so the
+        // editor highlights and paints exactly under the cursor.
+        assert_eq!(
+            virtual_cursor(PhysicalPosition::new(640.0, 400.0), (1280, 800)),
+            (320.0, 200.0)
+        );
+        assert_eq!(
+            virtual_cursor(PhysicalPosition::new(800.0, 500.0), (1600, 1000)),
+            (320.0, 200.0)
+        );
+        assert_eq!(
+            virtual_cursor(PhysicalPosition::new(0.0, 0.0), (1920, 1080)),
+            (0.0, 0.0)
+        );
     }
 }

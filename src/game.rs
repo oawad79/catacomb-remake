@@ -11,10 +11,11 @@ use std::collections::VecDeque;
 
 use crate::audio::Sfx;
 use crate::level::{
-    self, Goal, Level, MAP_H, MAP_W, T_DOOR_H, T_DOOR_V, T_FLOOR, T_KEY, T_POTION, T_SCROLL,
+    self, Goal, Level, MAP_H, MAP_W, MonsterSpawn, T_DOOR_H, T_DOOR_V, T_FLOOR, T_KEY, T_POTION,
+    T_SCROLL, T_SECRET_GATE, T_TELEPORTER,
 };
 #[cfg(test)]
-use crate::level::{CAT_H, CAT_W, T_CHEST, T_SECRET_GATE, T_TELEPORTER};
+use crate::level::{CAT_H, CAT_W, T_CHEST};
 
 pub const VIRTUAL_W: f32 = 640.0;
 pub const VIRTUAL_H: f32 = 400.0;
@@ -86,6 +87,18 @@ pub struct Input {
     /// Escape edge. During play it opens/cancels the return-to-menu dialog;
     /// on the title it opens/cancels the exit-the-game dialog.
     pub escape_pressed: bool,
+    /// Cursor position in virtual 640x400 screen coordinates. `None` when the
+    /// pointer left the window. The editor uses this to pick tiles.
+    pub mouse_pos: Option<(f32, f32)>,
+    /// Mouse buttons held this frame. Left paints, right erases in the editor;
+    /// both still work as Fire everywhere else.
+    pub mouse_left: bool,
+    pub mouse_right: bool,
+    /// Any mouse-button press edge, used to dismiss the splash/demo.
+    pub mouse_pressed: bool,
+    /// WASD camera movement in the editor, in virtual pixels per frame.
+    pub editor_pan_x: f32,
+    pub editor_pan_y: f32,
 }
 
 impl Input {
@@ -108,6 +121,11 @@ impl Input {
             || self.menu_toggle
             || self.menu_delta != 0
             || self.escape_pressed
+            || self.mouse_left
+            || self.mouse_right
+            || self.mouse_pressed
+            || self.editor_pan_x != 0.0
+            || self.editor_pan_y != 0.0
     }
 }
 
@@ -119,6 +137,7 @@ impl Input {
 pub enum Mode {
     Title,
     Config,
+    Editor,
     Playing,
     LevelComplete,
     Dead,
@@ -132,6 +151,7 @@ pub enum TitleRow {
     Mode,
     Level,
     Config,
+    Editor,
     Start,
 }
 
@@ -147,6 +167,308 @@ pub enum ConfigRow {
 pub enum PaintTheme {
     Catacomb,
     Forest,
+}
+
+// ---------------------------------------------------------------------------
+// Level editor
+// ---------------------------------------------------------------------------
+
+/// Top strip used by the editor toolbar. Tiles are drawn below it, with a
+/// status strip at the bottom of the virtual screen.
+/// Slim title strip above the editor canvas.
+pub const EDITOR_TOP: f32 = 24.0;
+pub const EDITOR_BOTTOM: f32 = 28.0;
+/// Vertical settings panel on the right, leaving the rest for the map.
+pub const EDITOR_PANEL_W: f32 = 176.0;
+pub const EDITOR_PANEL_X: f32 = VIRTUAL_W - EDITOR_PANEL_W;
+pub const EDITOR_STEP: usize = 16;
+
+/// Compact settings rows and clickable brush palette. These live here so the
+/// renderer and the hit-test use the exact same geometry.
+pub const EDITOR_ROW_Y: f32 = 30.0;
+pub const EDITOR_ROW_STEP: f32 = 26.0;
+pub const EDITOR_PALETTE_X: f32 = 12.0;
+pub const EDITOR_PALETTE_Y: f32 = 140.0;
+pub const EDITOR_PALETTE_CELL: f32 = 18.0;
+pub const EDITOR_PALETTE_GAP: f32 = 3.0;
+pub const EDITOR_PALETTE_COLS: usize = 5;
+pub const EDITOR_BUTTON_Y: f32 = 234.0;
+pub const EDITOR_BUTTON_STEP: f32 = 26.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditorSource {
+    New,
+    Original,
+    Watabou,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditorRow {
+    Source,
+    Level,
+    Width,
+    Height,
+    Save,
+    Play,
+    Back,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditorBrush {
+    Floor,
+    Wall,
+    Crack,
+    DoorV,
+    DoorH,
+    Teleporter,
+    SecretGate,
+    Potion,
+    Scroll,
+    Key,
+    Chest,
+    Player,
+    Goblin,
+    Skeleton,
+    Ogre,
+    Gargoyle,
+    Dragon,
+    Turbogre,
+    GunNorth,
+    GunWest,
+}
+
+/// Every selectable editor brush, in left/right cycling order.
+pub const EDITOR_BRUSHES: &[EditorBrush] = &[
+    EditorBrush::Floor,
+    EditorBrush::Wall,
+    EditorBrush::Crack,
+    EditorBrush::DoorV,
+    EditorBrush::DoorH,
+    EditorBrush::Teleporter,
+    EditorBrush::SecretGate,
+    EditorBrush::Potion,
+    EditorBrush::Scroll,
+    EditorBrush::Key,
+    EditorBrush::Chest,
+    EditorBrush::Player,
+    EditorBrush::Goblin,
+    EditorBrush::Skeleton,
+    EditorBrush::Ogre,
+    EditorBrush::Gargoyle,
+    EditorBrush::Dragon,
+    EditorBrush::Turbogre,
+    EditorBrush::GunNorth,
+    EditorBrush::GunWest,
+];
+
+/// Top-left virtual position of one brush palette icon.
+pub fn editor_palette_cell(index: usize) -> (f32, f32) {
+    let stride = EDITOR_PALETTE_CELL + EDITOR_PALETTE_GAP;
+    let col = index % EDITOR_PALETTE_COLS;
+    let row = index / EDITOR_PALETTE_COLS;
+    (
+        EDITOR_PANEL_X + EDITOR_PALETTE_X + col as f32 * stride,
+        EDITOR_PALETTE_Y + row as f32 * stride,
+    )
+}
+
+/// Hit-test the clickable brush grid. Returns the brush index under a virtual
+/// screen position, or `None` outside the palette.
+pub fn editor_palette_index_at(x: f32, y: f32) -> Option<usize> {
+    if x < EDITOR_PANEL_X || x >= VIRTUAL_W {
+        return None;
+    }
+    let stride = EDITOR_PALETTE_CELL + EDITOR_PALETTE_GAP;
+    let local_x = x - EDITOR_PANEL_X - EDITOR_PALETTE_X;
+    let local_y = y - EDITOR_PALETTE_Y;
+    if local_x < 0.0 || local_y < 0.0 {
+        return None;
+    }
+    let col = (local_x / stride) as usize;
+    let row = (local_y / stride) as usize;
+    if col >= EDITOR_PALETTE_COLS || row * EDITOR_PALETTE_COLS + col >= EDITOR_BRUSHES.len() {
+        return None;
+    }
+    // Ignore the three-pixel gutter between icons.
+    if local_x % stride > EDITOR_PALETTE_CELL || local_y % stride > EDITOR_PALETTE_CELL {
+        return None;
+    }
+    Some(row * EDITOR_PALETTE_COLS + col)
+}
+
+/// Hit-test a settings/action row in the right panel.
+pub fn editor_panel_row_at(x: f32, y: f32) -> Option<EditorRow> {
+    if x < EDITOR_PANEL_X || x >= VIRTUAL_W {
+        return None;
+    }
+    const SETTINGS: [EditorRow; 4] = [
+        EditorRow::Source,
+        EditorRow::Level,
+        EditorRow::Width,
+        EditorRow::Height,
+    ];
+    for (i, row) in SETTINGS.iter().enumerate() {
+        let ry = EDITOR_ROW_Y + i as f32 * EDITOR_ROW_STEP;
+        if y >= ry - 4.0 && y <= ry + EDITOR_ROW_STEP - 4.0 {
+            return Some(*row);
+        }
+    }
+    const ACTIONS: [EditorRow; 3] = [EditorRow::Save, EditorRow::Play, EditorRow::Back];
+    for (i, row) in ACTIONS.iter().enumerate() {
+        let ry = EDITOR_BUTTON_Y + i as f32 * EDITOR_BUTTON_STEP;
+        if y >= ry - 4.0 && y <= ry + EDITOR_BUTTON_STEP - 4.0 {
+            return Some(*row);
+        }
+    }
+    None
+}
+
+impl EditorBrush {
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorBrush::Floor => "FLOOR",
+            EditorBrush::Wall => "WALL",
+            EditorBrush::Crack => "CRACK",
+            EditorBrush::DoorV => "DOOR V",
+            EditorBrush::DoorH => "DOOR H",
+            EditorBrush::Teleporter => "TELEPORTER",
+            EditorBrush::SecretGate => "SECRET GATE",
+            EditorBrush::Potion => "POTION",
+            EditorBrush::Scroll => "SCROLL",
+            EditorBrush::Key => "KEY",
+            EditorBrush::Chest => "CHEST",
+            EditorBrush::Player => "PLAYER START",
+            EditorBrush::Goblin => "GOBLIN",
+            EditorBrush::Skeleton => "SKELETON",
+            EditorBrush::Ogre => "OGRE",
+            EditorBrush::Gargoyle => "GARGOYLE",
+            EditorBrush::Dragon => "DRAGON",
+            EditorBrush::Turbogre => "TURBOGRE",
+            EditorBrush::GunNorth => "GUN N",
+            EditorBrush::GunWest => "GUN W",
+        }
+    }
+
+    /// Monster brushes carry a spawn kind; terrain brushes do not.
+    pub fn monster_kind(self) -> Option<u8> {
+        match self {
+            EditorBrush::Goblin => Some(0),
+            EditorBrush::Skeleton => Some(1),
+            EditorBrush::Ogre => Some(2),
+            EditorBrush::Gargoyle => Some(3),
+            EditorBrush::Dragon => Some(4),
+            EditorBrush::Turbogre => Some(5),
+            EditorBrush::GunNorth => Some(6),
+            EditorBrush::GunWest => Some(7),
+            _ => None,
+        }
+    }
+
+    fn tile(self) -> u8 {
+        match self {
+            EditorBrush::Floor => level::T_FLOOR,
+            EditorBrush::Wall => level::T_WALL_FIRST,
+            EditorBrush::Crack => level::T_CRACKED_FIRST,
+            EditorBrush::DoorV => level::T_DOOR_V,
+            EditorBrush::DoorH => level::T_DOOR_H,
+            EditorBrush::Teleporter => level::T_TELEPORTER,
+            EditorBrush::SecretGate => level::T_SECRET_GATE,
+            EditorBrush::Potion => level::T_POTION,
+            EditorBrush::Scroll => level::T_SCROLL,
+            EditorBrush::Key => level::T_KEY,
+            EditorBrush::Chest => level::T_CHEST,
+            EditorBrush::Player => level::T_FLOOR,
+            _ => level::T_FLOOR,
+        }
+    }
+
+    fn goal(self) -> Option<bool> {
+        match self {
+            EditorBrush::Teleporter => Some(false),
+            EditorBrush::SecretGate => Some(true),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct EditorState {
+    pub source: EditorSource,
+    pub source_index: usize,
+    pub new_width: usize,
+    pub new_height: usize,
+    pub focus: EditorRow,
+    pub brush_index: usize,
+    pub cam: (f32, f32),
+    pub hover: Option<(i32, i32)>,
+    pub current_name: String,
+    pub dirty: bool,
+}
+
+impl EditorState {
+    const ROWS: &'static [EditorRow] = &[
+        EditorRow::Source,
+        EditorRow::Level,
+        EditorRow::Width,
+        EditorRow::Height,
+        EditorRow::Save,
+        EditorRow::Play,
+        EditorRow::Back,
+    ];
+
+    fn new() -> EditorState {
+        EditorState {
+            source: EditorSource::New,
+            source_index: 0,
+            new_width: 64,
+            new_height: 64,
+            focus: EditorRow::Source,
+            brush_index: 0,
+            cam: (0.0, 0.0),
+            hover: None,
+            current_name: "UNTITLED".to_string(),
+            dirty: false,
+        }
+    }
+
+    pub fn brush(&self) -> EditorBrush {
+        EDITOR_BRUSHES[self.brush_index.min(EDITOR_BRUSHES.len() - 1)]
+    }
+
+    pub fn focused_row(&self) -> EditorRow {
+        Self::ROWS
+            .iter()
+            .find(|r| **r == self.focus)
+            .copied()
+            .unwrap_or(Self::ROWS[0])
+    }
+
+    /// Width/height rows move in 16-tile steps and stay inside the map.
+    pub fn stepped_size(value: usize, delta: i32) -> usize {
+        let max = level::MAP_W.min(level::MAP_H);
+        let current = (value / EDITOR_STEP) as i32;
+        (current + delta.signum()).clamp(1, (max / EDITOR_STEP) as i32) as usize * EDITOR_STEP
+    }
+
+    pub fn move_focus(&mut self, delta: i32) {
+        let count = Self::ROWS.len() as i32;
+        let current = Self::ROWS
+            .iter()
+            .position(|r| *r == self.focus)
+            .unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(count) as usize;
+        self.focus = Self::ROWS[next];
+    }
+
+    pub fn source_count(&self) -> usize {
+        match self.source {
+            EditorSource::New => 0,
+            EditorSource::Original => level::LEVEL_COUNT,
+            EditorSource::Watabou => level::watabou_level_count(),
+            EditorSource::Custom => level::custom_level_count(),
+        }
+    }
 }
 
 pub struct Player {
@@ -373,6 +695,11 @@ pub struct Game {
     pub config_focus: ConfigRow,
     /// Cosmetic wall/floor paint selected in the configuration screen.
     pub theme: PaintTheme,
+    /// Full state of the level editor, kept separate from the running level.
+    pub editor: EditorState,
+    /// True while playtesting the editor's current level, so finishing it
+    /// returns to the editor instead of advancing the bundled campaign.
+    pub editor_test: bool,
     /// Title picker source: `false` uses the bundled original level JSON
     /// assets, `true` uses the bundled Watabou dungeon pool.
     pub watabou: bool,
@@ -733,6 +1060,8 @@ impl Game {
             title_focus: 0,
             config_focus: ConfigRow::Paint,
             theme: PaintTheme::Catacomb,
+            editor: EditorState::new(),
+            editor_test: false,
             watabou: false,
             total_time: 0.0,
             next_level: None,
@@ -755,11 +1084,18 @@ impl Game {
     /// menu so returning from a run leaves a clean, quiet title backdrop.
     fn load_level_state(&mut self, index: usize, reset_player: bool) {
         self.level_index = index.min(self.max_level_index());
-        self.level = if self.watabou {
+        let next = if self.watabou {
             level::watabou_campaign_level(self.level_index)
         } else {
             level::load_level(self.level_index).unwrap()
         };
+        self.apply_level(next, reset_player);
+    }
+
+    /// Put an owned level into the running game. The editor uses this to
+    /// playtest its current grid without touching the bundled level tables.
+    fn apply_level(&mut self, next: Level, reset_player: bool) {
+        self.level = next;
         let (px, py) = self.level.player_start;
         if reset_player {
             self.player = Player::new(px as f32 + 0.5, py as f32 + 0.5);
@@ -775,12 +1111,12 @@ impl Game {
             .level
             .monsters
             .iter()
-            // Level tokens mark the monster's upper-left character, while
-            // Monster positions are sprite centres. Offset by half the
-            // footprint so large creatures line up with the original tiles.
+            // Original level tokens mark the footprint's upper-left tile;
+            // editor brushes store the sprite-centre tile. Monster positions
+            // are always sprite centres.
             .map(|m| {
-                let half = level::MonsterSpawn::size(m.kind) as f32 * 0.5;
-                Monster::new(m.kind, m.x as f32 + half, m.y as f32 + half)
+                let (cx, cy) = m.center();
+                Monster::new(m.kind, cx, cy)
             })
             .collect();
         self.shots.clear();
@@ -810,6 +1146,7 @@ impl Game {
         self.attract = false;
         self.mode = Mode::Title;
         self.config_focus = ConfigRow::Paint;
+        self.editor_test = false;
         self.score = 0;
         self.kills = 0;
         self.total_time = 0.0;
@@ -834,6 +1171,7 @@ impl Game {
         TitleRow::Mode,
         TitleRow::Level,
         TitleRow::Config,
+        TitleRow::Editor,
         TitleRow::Start,
     ];
 
@@ -885,7 +1223,7 @@ impl Game {
                     .rem_euclid(self.level_count().max(1) as i32)
                     as usize;
             }
-            TitleRow::Config | TitleRow::Start => {}
+            TitleRow::Config | TitleRow::Editor | TitleRow::Start => {}
         }
     }
 
@@ -898,6 +1236,333 @@ impl Game {
     /// Leave configuration and return to the title menu.
     pub fn close_config(&mut self) {
         self.mode = Mode::Title;
+    }
+
+    /// Open the editor on a fresh blank level. Existing bundled levels are
+    /// only ever cloned into the editor's own `Level`.
+    pub fn open_editor(&mut self) {
+        let w = self.editor.new_width;
+        let h = self.editor.new_height;
+        self.editor = EditorState::new();
+        self.editor.new_width = w;
+        self.editor.new_height = h;
+        self.editor_source_rebuild();
+        self.editor_test = false;
+        self.splash = false;
+        self.mode = Mode::Editor;
+    }
+
+    /// Close the editor without saving. Bundled assets were never modified.
+    pub fn close_editor(&mut self) {
+        self.editor_test = false;
+        self.mode = Mode::Title;
+        self.load_level_state(self.title_choice, true);
+    }
+
+    /// Width/height of the level currently being edited.
+    pub fn editor_dimensions(&self) -> (i32, i32) {
+        let (x0, y0, x1, y1) = self.level.bounds;
+        (x1 - x0 + 1, y1 - y0 + 1)
+    }
+
+    /// Reload the editor canvas from the selected source. Original and Watabou
+    /// levels are read through the embedded tables and then owned by `self.level`,
+    /// so any edits stay in memory until explicitly saved as a custom level.
+    pub fn editor_source_rebuild(&mut self) {
+        let source = self.editor.source;
+        let index = self.editor.source_index;
+        let result: Result<(Level, String), String> = match source {
+            EditorSource::New => {
+                let w = self.editor.new_width;
+                let h = self.editor.new_height;
+                Level::blank_level(w, h).map(|l| (l, "UNTITLED".to_string()))
+            }
+            EditorSource::Original => {
+                level::load_level(index).map(|l| (l, format!("ORIGINAL {:02}", index + 1)))
+            }
+            EditorSource::Watabou => {
+                let l = level::watabou_campaign_level(index);
+                Ok((l, format!("WATABOU {:03}", index + 1)))
+            }
+            EditorSource::Custom => {
+                level::load_custom_level(index).map(|l| (l, level::custom_level_name(index)))
+            }
+        };
+        match result {
+            Ok((next, name)) => {
+                let (x0, y0, x1, y1) = next.bounds;
+                self.editor.new_width = (x1 - x0 + 1).max(0) as usize;
+                self.editor.new_height = (y1 - y0 + 1).max(0) as usize;
+                self.editor.current_name = name;
+                self.level = next;
+                self.editor.dirty = false;
+                self.editor.hover = None;
+                self.editor.cam = (x0 as f32 * TILE_PX, y0 as f32 * TILE_PX);
+                self.editor_clamp_cam();
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    /// Choose an editor source and template index. Exposed for tests and the
+    /// editor's left/right controls.
+    pub fn editor_select_source(&mut self, source: EditorSource, index: usize) {
+        self.editor.source = source;
+        let count = self.editor.source_count();
+        self.editor.source_index = if count == 0 { 0 } else { index.min(count - 1) };
+        self.editor_source_rebuild();
+    }
+
+    pub fn editor_select_brush(&mut self, index: usize) {
+        self.editor.brush_index = index.min(EDITOR_BRUSHES.len() - 1);
+    }
+
+    fn editor_clamp_cam(&mut self) {
+        let (x0, y0, x1, y1) = self.level.bounds;
+        let view_w = EDITOR_PANEL_X;
+        let view_h = VIRTUAL_H - EDITOR_TOP - EDITOR_BOTTOM;
+        let min_x = x0 as f32 * TILE_PX;
+        let max_x = (x1 + 1) as f32 * TILE_PX;
+        let min_y = y0 as f32 * TILE_PX;
+        let max_y = (y1 + 1) as f32 * TILE_PX;
+        self.editor.cam.0 = if max_x - min_x <= view_w {
+            min_x
+        } else {
+            self.editor.cam.0.clamp(min_x, max_x - view_w)
+        };
+        self.editor.cam.1 = if max_y - min_y <= view_h {
+            min_y
+        } else {
+            self.editor.cam.1.clamp(min_y, max_y - view_h)
+        };
+    }
+
+    fn editor_hovered_tile(&mut self, input: &Input) -> Option<(i32, i32)> {
+        let Some((mx, my)) = input.mouse_pos else {
+            self.editor.hover = None;
+            return None;
+        };
+        if mx < 0.0 || mx >= EDITOR_PANEL_X || my < EDITOR_TOP || my >= VIRTUAL_H - EDITOR_BOTTOM {
+            self.editor.hover = None;
+            return None;
+        }
+        let wx = mx + self.editor.cam.0;
+        let wy = my - EDITOR_TOP + self.editor.cam.1;
+        let tx = (wx / TILE_PX).floor() as i32;
+        let ty = (wy / TILE_PX).floor() as i32;
+        let (x0, y0, x1, y1) = self.level.bounds;
+        if tx < x0 || ty < y0 || tx > x1 || ty > y1 {
+            self.editor.hover = None;
+            return None;
+        }
+        self.editor.hover = Some((tx, ty));
+        Some((tx, ty))
+    }
+
+    fn editor_remove_monster_at(&mut self, x: i32, y: i32) {
+        self.level.monsters.retain(|m| {
+            let size = MonsterSpawn::size(m.kind) as f32;
+            let (ox, oy) = m.origin();
+            let (fx, fy) = (x as f32, y as f32);
+            !(fx >= ox && fx < ox + size && fy >= oy && fy < oy + size)
+        });
+    }
+
+    fn editor_remove_goal_at(&mut self, x: i32, y: i32) {
+        self.level
+            .goals
+            .retain(|g| !(x >= g.x && x <= g.x + 1 && y >= g.y && y <= g.y + 1));
+    }
+
+    /// Keep a centered monster brush inside the level bounds. Unlike original
+    /// tokens (upper-left tile), editor brushes store the tile the sprite is
+    /// centred on, so clicks near an edge need a half-footprint margin.
+    fn editor_monster_center(&self, x: i32, y: i32, kind: u8) -> (i32, i32) {
+        let margin = MonsterSpawn::size(kind) / 2;
+        let (x0, y0, x1, y1) = self.level.bounds;
+        let inset_x = margin.min((x1 - x0) / 2);
+        let inset_y = margin.min((y1 - y0) / 2);
+        (
+            x.clamp(x0 + inset_x, x1 - inset_x),
+            y.clamp(y0 + inset_y, y1 - inset_y),
+        )
+    }
+
+    fn editor_apply_brush(&mut self, x: i32, y: i32, brush: EditorBrush) {
+        if let Some(kind) = brush.monster_kind() {
+            self.editor_remove_monster_at(x, y);
+            let (mx, my) = self.editor_monster_center(x, y, kind);
+            let monster = MonsterSpawn {
+                x: mx,
+                y: my,
+                kind,
+                centered: true,
+            };
+            let (ox, oy) = monster.origin();
+            let size = MonsterSpawn::size(kind) as f32;
+            for sy in (oy.floor() as i32)..=(oy + size - 0.001).floor() as i32 {
+                for sx in (ox.floor() as i32)..=(ox + size - 0.001).floor() as i32 {
+                    self.level.set_tile(sx, sy, T_FLOOR);
+                }
+            }
+            self.level.monsters.push(monster);
+        } else if let Some(secret) = brush.goal() {
+            self.editor_remove_goal_at(x, y);
+            let tile = if secret { T_SECRET_GATE } else { T_TELEPORTER };
+            self.level.set_tile(x, y, tile);
+            self.level.goals.push(Goal {
+                x,
+                y,
+                warp: None,
+                secret,
+            });
+        } else {
+            self.editor_remove_monster_at(x, y);
+            self.editor_remove_goal_at(x, y);
+            if brush == EditorBrush::Player {
+                self.level.player_start = (x, y);
+            }
+            self.level.set_tile(x, y, brush.tile());
+        }
+        self.editor.dirty = true;
+    }
+
+    fn editor_erase(&mut self, x: i32, y: i32) {
+        self.editor_remove_monster_at(x, y);
+        self.editor_remove_goal_at(x, y);
+        self.level.set_tile(x, y, T_FLOOR);
+        self.editor.dirty = true;
+    }
+
+    /// Handle a left-button press in the settings panel. Brushes are picked
+    /// from the palette; settings rows cycle and action rows activate, so the
+    /// whole panel can be driven with the mouse while arrows still work.
+    fn editor_click(&mut self, x: f32, y: f32) {
+        if let Some(index) = editor_palette_index_at(x, y) {
+            self.editor_select_brush(index);
+            return;
+        }
+        if let Some(row) = editor_panel_row_at(x, y) {
+            self.editor.focus = row;
+            match row {
+                EditorRow::Save => self.editor_save(),
+                EditorRow::Play => self.editor_play(),
+                EditorRow::Back => self.close_editor(),
+                EditorRow::Source | EditorRow::Level | EditorRow::Width | EditorRow::Height => {
+                    self.editor_adjust_focus(1)
+                }
+            }
+        }
+    }
+
+    fn editor_update(&mut self, dt: f32, input: &Input) {
+        self.editor.cam.0 += input.editor_pan_x * 420.0 * dt;
+        self.editor.cam.1 += input.editor_pan_y * 420.0 * dt;
+        self.editor_clamp_cam();
+        let hover = self.editor_hovered_tile(input);
+        let brush = self.editor.brush();
+        if let Some((x, y)) = hover {
+            if input.mouse_left {
+                self.editor_apply_brush(x, y, brush);
+            }
+            if input.mouse_right {
+                self.editor_erase(x, y);
+            }
+        }
+    }
+
+    fn editor_move_focus(&mut self, delta: i32) {
+        self.editor.move_focus(delta);
+    }
+
+    fn editor_adjust_focus(&mut self, delta: i32) {
+        let direction = if delta == 0 { 1 } else { delta.signum() };
+        match self.editor.focused_row() {
+            EditorRow::Source => {
+                const SOURCES: [EditorSource; 4] = [
+                    EditorSource::New,
+                    EditorSource::Original,
+                    EditorSource::Watabou,
+                    EditorSource::Custom,
+                ];
+                let current = SOURCES
+                    .iter()
+                    .position(|s| *s == self.editor.source)
+                    .unwrap_or(0) as i32;
+                let next = (current + direction).rem_euclid(SOURCES.len() as i32) as usize;
+                self.editor_select_source(SOURCES[next], 0);
+            }
+            EditorRow::Level => {
+                let count = self.editor.source_count();
+                if count > 0 {
+                    self.editor.source_index = (self.editor.source_index as i32 + direction)
+                        .rem_euclid(count as i32)
+                        as usize;
+                    self.editor_source_rebuild();
+                }
+            }
+            EditorRow::Width => {
+                if self.editor.source == EditorSource::New {
+                    self.editor.new_width =
+                        EditorState::stepped_size(self.editor.new_width, direction);
+                    self.editor_source_rebuild();
+                }
+            }
+            EditorRow::Height => {
+                if self.editor.source == EditorSource::New {
+                    self.editor.new_height =
+                        EditorState::stepped_size(self.editor.new_height, direction);
+                    self.editor_source_rebuild();
+                }
+            }
+            EditorRow::Save | EditorRow::Play | EditorRow::Back => {}
+        }
+    }
+
+    fn editor_activate_focus(&mut self) {
+        match self.editor.focused_row() {
+            EditorRow::Save => self.editor_save(),
+            EditorRow::Play => self.editor_play(),
+            EditorRow::Back => self.close_editor(),
+            _ => self.editor_adjust_focus(1),
+        }
+    }
+
+    fn editor_save(&mut self) {
+        let name = if self.editor.current_name == "UNTITLED" {
+            format!("EDIT{:02}", level::custom_level_count() + 1)
+        } else {
+            self.editor.current_name.clone()
+        };
+        match level::save_custom_level(&name, &self.level) {
+            Ok(path) => {
+                let files = level::custom_level_files();
+                let index = files
+                    .iter()
+                    .position(|p| p == &path)
+                    .unwrap_or_else(|| files.len().saturating_sub(1));
+                self.editor.source = EditorSource::Custom;
+                self.editor.source_index = index;
+                self.editor.current_name = level::custom_level_name(index);
+                self.editor.dirty = false;
+                let file = path.file_name().and_then(|s| s.to_str()).unwrap_or("level");
+                self.say(format!("SAVED {file}"));
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    fn editor_play(&mut self) {
+        let next = self.level.clone();
+        self.editor_test = true;
+        self.splash = false;
+        self.score = 0;
+        self.kills = 0;
+        self.total_time = 0.0;
+        self.next_level = None;
+        self.apply_level(next, true);
+        self.mode = Mode::Playing;
+        self.say("TESTING LEVEL - ESC TO RETURN".to_string());
     }
 
     pub fn set_theme(&mut self, theme: PaintTheme) {
@@ -1005,6 +1670,12 @@ impl Game {
             menu_toggle: false,
             menu_delta: 0,
             escape_pressed: false,
+            mouse_pos: None,
+            mouse_left: false,
+            mouse_right: false,
+            mouse_pressed: false,
+            editor_pan_x: 0.0,
+            editor_pan_y: 0.0,
         }
     }
 
@@ -1067,6 +1738,12 @@ impl Game {
         if input.escape_pressed && !self.attract {
             match self.mode {
                 Mode::Config => self.close_config(),
+                Mode::Editor => self.close_editor(),
+                Mode::Playing | Mode::LevelComplete | Mode::Dead if self.editor_test => {
+                    self.editor_test = false;
+                    self.mode = Mode::Editor;
+                    self.editor_clamp_cam();
+                }
                 Mode::Title => self.splash = true,
                 _ => self.confirm_quit = true,
             }
@@ -1102,11 +1779,13 @@ impl Game {
                     self.adjust_title_focus(input.menu_delta);
                 }
                 if input.fire_pressed || input.start_pressed {
-                    if self.title_focus_row() == TitleRow::Config {
-                        self.open_config();
-                    } else {
-                        let lv = self.title_choice;
-                        self.start_new_game(lv);
+                    match self.title_focus_row() {
+                        TitleRow::Config => self.open_config(),
+                        TitleRow::Editor => self.open_editor(),
+                        _ => {
+                            let lv = self.title_choice;
+                            self.start_new_game(lv);
+                        }
                     }
                 }
             }
@@ -1127,6 +1806,31 @@ impl Game {
                     }
                 }
             }
+            Mode::Editor => {
+                if input.menu_up {
+                    self.editor_move_focus(-1);
+                }
+                if input.menu_down {
+                    self.editor_move_focus(1);
+                }
+                if input.menu_delta != 0 || input.menu_toggle {
+                    self.editor_adjust_focus(input.menu_delta);
+                }
+                // Mouse clicks paint/erase or use the panel; Fire/Enter
+                // activates the focused row without double-triggering on a
+                // mouse-down.
+                if input.mouse_pressed && input.mouse_left {
+                    if let Some((x, y)) = input.mouse_pos {
+                        self.editor_click(x, y);
+                    }
+                }
+                if input.start_pressed
+                    || (input.fire_pressed && !input.mouse_left && !input.mouse_right)
+                {
+                    self.editor_activate_focus();
+                }
+                self.editor_update(dt, input);
+            }
             Mode::Playing => {
                 self.total_time += dt;
                 self.update_player(dt, input);
@@ -1138,6 +1842,13 @@ impl Game {
             }
             Mode::LevelComplete => {
                 self.update_effects(dt);
+                if self.editor_test {
+                    if input.fire_pressed || input.start_pressed {
+                        self.editor_test = false;
+                        self.mode = Mode::Editor;
+                    }
+                    return;
+                }
                 if input.fire_pressed || input.start_pressed {
                     if let Some(next) = self.next_level.take() {
                         self.enter_level(next, false);
@@ -1155,6 +1866,13 @@ impl Game {
             }
             Mode::Dead => {
                 self.update_effects(dt);
+                if self.editor_test {
+                    if input.fire_pressed || input.start_pressed {
+                        self.editor_test = false;
+                        self.mode = Mode::Editor;
+                    }
+                    return;
+                }
                 if input.fire_pressed || input.start_pressed {
                     if !self.attract {
                         self.best = self.best.max(self.score);
@@ -1549,6 +2267,11 @@ impl Game {
         };
         self.score += 100 + self.level_index as u32 * 50;
         self.flash = 0.8;
+        if self.editor_test {
+            self.next_level = None;
+            self.mode = Mode::LevelComplete;
+            return;
+        }
         let destination = g.warp.unwrap_or(self.level_index + 2);
         if destination > self.level_count() {
             self.best = self.best.max(self.score);
@@ -2556,7 +3279,7 @@ mod tests {
     fn title_focus_navigates_rows_and_changes_the_selected_value() {
         let mut g = Game::new();
         assert_eq!(g.title_focus_row(), TitleRow::Mode);
-        assert_eq!(g.title_rows().len(), 4);
+        assert_eq!(g.title_rows().len(), 5);
 
         step(
             &mut g,
@@ -2588,7 +3311,7 @@ mod tests {
 
         step(
             &mut g,
-            3,
+            4,
             &Input {
                 menu_down: true,
                 ..Default::default()
@@ -2609,7 +3332,7 @@ mod tests {
             },
         );
         assert!(g.watabou);
-        assert_eq!(g.title_rows().len(), 4, "seed and size rows were removed");
+        assert_eq!(g.title_rows().len(), 5, "seed and size rows were removed");
 
         step(
             &mut g,
@@ -2714,10 +3437,290 @@ mod tests {
                 TitleRow::Mode,
                 TitleRow::Level,
                 TitleRow::Config,
+                TitleRow::Editor,
                 TitleRow::Start
             ]
         );
-        assert_eq!(g.title_rows().len(), 4);
+        assert_eq!(g.title_rows().len(), 5);
+    }
+
+    #[test]
+    fn editor_new_level_size_changes_in_steps() {
+        let mut g = Game::new();
+        g.open_editor();
+        assert_eq!(g.mode, Mode::Editor);
+        assert_eq!(g.editor_dimensions(), (64, 64));
+
+        g.editor.focus = EditorRow::Width;
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.editor_dimensions(), (80, 64));
+
+        g.editor.focus = EditorRow::Height;
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_delta: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.editor_dimensions(), (80, 80));
+        assert_eq!(g.level.tile(1, 1), T_FLOOR);
+        assert_eq!(g.level.tile(79, 79), level::T_WALL_FIRST);
+    }
+
+    #[test]
+    fn editor_mouse_paints_and_erases_monsters() {
+        let mut g = Game::new();
+        g.open_editor();
+        let goblin = EDITOR_BRUSHES
+            .iter()
+            .position(|b| *b == EditorBrush::Goblin)
+            .unwrap();
+        g.editor_select_brush(goblin);
+        let pos = (10.0 * TILE_PX + 8.0, EDITOR_TOP + 10.0 * TILE_PX + 8.0);
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pos),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.editor.hover, Some((10, 10)));
+        assert_eq!(g.level.monsters.len(), 1);
+        // Editor monsters store the clicked tile as the sprite centre, even
+        // when the footprint starts on a half-tile boundary.
+        assert_eq!(g.level.monsters[0].x, 10);
+        assert_eq!(g.level.monsters[0].y, 10);
+        assert_eq!(g.level.monsters[0].kind, 0);
+        assert!(g.level.monsters[0].centered);
+        assert!(g.editor.dirty);
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pos),
+                mouse_right: true,
+                ..Default::default()
+            },
+        );
+        assert!(g.level.monsters.is_empty());
+    }
+
+    #[test]
+    fn editor_large_monster_is_centred_on_the_clicked_tile() {
+        let mut g = Game::new();
+        g.open_editor();
+        let dragon = EDITOR_BRUSHES
+            .iter()
+            .position(|b| *b == EditorBrush::Dragon)
+            .unwrap();
+        g.editor_select_brush(dragon);
+        let (x, y) = (20.0 * TILE_PX + 8.0, EDITOR_TOP + 20.0 * TILE_PX + 8.0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((x, y)),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        let spawn = g.level.monsters[0];
+        assert_eq!(spawn.kind, 4);
+        assert_eq!((spawn.x, spawn.y), (20, 20));
+        assert!(spawn.centered);
+        let (cx, cy) = spawn.center();
+        assert_eq!((cx * TILE_PX, cy * TILE_PX), (x, y - EDITOR_TOP));
+        let (ox, oy) = spawn.origin();
+        assert_eq!((ox, oy), (18.0, 18.0));
+    }
+
+    #[test]
+    fn editor_mouse_paints_terrain_and_player_start() {
+        let mut g = Game::new();
+        g.open_editor();
+        let brush_index = |brush| EDITOR_BRUSHES.iter().position(|b| *b == brush).unwrap();
+        let pos = |x, y| {
+            (
+                x as f32 * TILE_PX + 8.0,
+                EDITOR_TOP + y as f32 * TILE_PX + 8.0,
+            )
+        };
+
+        g.editor_select_brush(brush_index(EditorBrush::Player));
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pos(12, 9)),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.level.player_start, (12, 9));
+        assert_eq!(g.level.tile(12, 9), T_FLOOR);
+
+        g.editor_select_brush(brush_index(EditorBrush::Wall));
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pos(13, 9)),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.level.tile(13, 9), level::T_WALL_FIRST);
+    }
+
+    #[test]
+    fn editor_settings_panel_does_not_paint_the_map() {
+        let mut g = Game::new();
+        g.open_editor();
+        let pos = (EDITOR_PANEL_X + 20.0, EDITOR_TOP + 40.0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(pos),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.editor.hover, None);
+        assert!(!g.editor.dirty, "clicking settings must not edit tiles");
+    }
+
+    #[test]
+    fn editor_palette_click_selects_brush_without_painting() {
+        let mut g = Game::new();
+        g.open_editor();
+        let index = EDITOR_BRUSHES
+            .iter()
+            .position(|b| *b == EditorBrush::Goblin)
+            .unwrap();
+        let (x, y) = editor_palette_cell(index);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((x + EDITOR_PALETTE_CELL * 0.5, y + EDITOR_PALETTE_CELL * 0.5)),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.editor.brush(), EditorBrush::Goblin);
+        assert_eq!(g.editor.hover, None);
+        assert!(!g.editor.dirty, "palette clicks must not edit tiles");
+    }
+
+    #[test]
+    fn editor_panel_row_click_activates_action() {
+        let mut g = Game::new();
+        g.open_editor();
+        let (x, _) = editor_palette_cell(0);
+        let back_y = EDITOR_BUTTON_Y + EDITOR_ROW_STEP * 2.0 + 8.0;
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((x, back_y)),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Title);
+    }
+
+    #[test]
+    fn editor_original_template_leaves_bundled_level_unchanged() {
+        let before = level::load_level(0).unwrap();
+        let mut target = None;
+        'search: for y in before.bounds.1..=before.bounds.3 {
+            for x in before.bounds.0..=before.bounds.2 {
+                let occupied = before
+                    .goals
+                    .iter()
+                    .any(|g| x >= g.x && x <= g.x + 1 && y >= g.y && y <= g.y + 1)
+                    || before.monsters.iter().any(|m| {
+                        let size = MonsterSpawn::size(m.kind);
+                        x >= m.x && x < m.x + size && y >= m.y && y < m.y + size
+                    });
+                if before.tile(x, y) == T_FLOOR && !occupied {
+                    target = Some((x, y));
+                    break 'search;
+                }
+            }
+        }
+        let (x, y) = target.expect("original level has an open floor tile");
+
+        let mut g = Game::new();
+        g.open_editor();
+        g.editor_select_source(EditorSource::Original, 0);
+        g.editor_apply_brush(x, y, EditorBrush::Wall);
+        assert_eq!(g.level.tile(x, y), level::T_WALL_FIRST);
+
+        let after = level::load_level(0).unwrap();
+        assert_eq!(after.tiles, before.tiles, "embedded level was modified");
+        assert_eq!(after.monsters.len(), before.monsters.len());
+    }
+
+    #[test]
+    fn editor_playtest_returns_to_editor_after_goal() {
+        let mut g = Game::new();
+        g.open_editor();
+        g.editor_play();
+        assert_eq!(g.mode, Mode::Playing);
+        assert!(g.editor_test);
+
+        let goal = g.level.goals[0];
+        g.player.x = goal.x as f32 + 0.5;
+        g.player.y = goal.y as f32 + 0.5;
+        step(&mut g, 1, &Input::default());
+        assert_eq!(g.mode, Mode::LevelComplete);
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                start_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Editor);
+        assert!(!g.editor_test);
+    }
+
+    #[test]
+    fn editor_playtest_escape_returns_to_editor() {
+        let mut g = Game::new();
+        g.open_editor();
+        g.editor_play();
+        step(
+            &mut g,
+            1,
+            &Input {
+                escape_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::Editor);
+        assert!(!g.editor_test);
+        assert!(!g.confirm_quit);
     }
 
     #[test]

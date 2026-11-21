@@ -29,6 +29,8 @@
 //! | `0xEF`        | west-firing gun                                     |
 //! | `0xF0`        | secret gate (goal)                                  |
 
+use std::path::{Path, PathBuf};
+
 /// Runtime map size. The original level JSON payloads are still 64x64; Watabou
 /// exports are scaled into this larger canvas so rooms are physically bigger.
 pub const MAP_W: usize = 256;
@@ -89,6 +91,10 @@ pub struct MonsterSpawn {
     /// 0 goblin, 1 skeleton, 2 ogre, 3 gargoyle, 4 dragon, 5 turbogre,
     /// 6 north-firing gun, 7 west-firing gun.
     pub kind: u8,
+    /// Original level tokens store the footprint's upper-left tile. Editor
+    /// brushes store the tile under the visible sprite centre instead, so a
+    /// click lands exactly on the monster even for even-sized footprints.
+    pub centered: bool,
 }
 
 impl MonsterSpawn {
@@ -100,6 +106,26 @@ impl MonsterSpawn {
             3 => 4,
             4 => 5,
             _ => 2, // both stationary guns are 2x2
+        }
+    }
+
+    /// Sprite centre in map-tile units.
+    pub fn center(&self) -> (f32, f32) {
+        if self.centered {
+            (self.x as f32 + 0.5, self.y as f32 + 0.5)
+        } else {
+            let half = Self::size(self.kind) as f32 * 0.5;
+            (self.x as f32 + half, self.y as f32 + half)
+        }
+    }
+
+    /// Upper-left corner of the collision footprint in map-tile units.
+    pub fn origin(&self) -> (f32, f32) {
+        if self.centered {
+            let half = Self::size(self.kind) as f32 * 0.5;
+            (self.x as f32 + 0.5 - half, self.y as f32 + 0.5 - half)
+        } else {
+            (self.x as f32, self.y as f32)
         }
     }
 }
@@ -197,16 +223,19 @@ impl Level {
                         x: x as i32,
                         y: y as i32,
                         kind: t - 0xE8,
+                        centered: false,
                     }),
                     0xEE => monsters.push(MonsterSpawn {
                         x: x as i32,
                         y: y as i32,
                         kind: 6,
+                        centered: false,
                     }),
                     0xEF => monsters.push(MonsterSpawn {
                         x: x as i32,
                         y: y as i32,
                         kind: 7,
+                        centered: false,
                     }),
                     _ => {}
                 }
@@ -241,6 +270,254 @@ impl Level {
             bounds: original_bounds(),
             cell_scale: 1,
         })
+    }
+
+    /// Create a blank editor level: wall border, open floor, a player start and
+    /// one exit. The width/height are source tiles, 16..=256 in each axis.
+    pub fn blank_level(width: usize, height: usize) -> Result<Level, String> {
+        if !(16..=MAP_W).contains(&width) || !(16..=MAP_H).contains(&height) {
+            return Err(format!(
+                "editor levels must be 16..{MAP_W} by 16..{MAP_H} tiles, got {width}x{height}"
+            ));
+        }
+        let mut tiles = vec![T_WALL_FIRST; MAP_LEN];
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                tiles[y * MAP_W + x] = T_FLOOR;
+            }
+        }
+        let goal = (width as i32 - 3, height as i32 - 3);
+        tiles[goal.1 as usize * MAP_W + goal.0 as usize] = T_TELEPORTER;
+        Ok(Level {
+            tiles,
+            player_start: (2, 2),
+            goals: vec![Goal {
+                x: goal.0,
+                y: goal.1,
+                warp: None,
+                secret: false,
+            }],
+            monsters: Vec::new(),
+            bounds: (0, 0, width as i32 - 1, height as i32 - 1),
+            cell_scale: 1,
+        })
+    }
+
+    /// Serialize a level for the editor. Coordinates are relative to the level's
+    /// bounds, so a Watabou template with a non-zero origin round-trips exactly.
+    pub fn to_editor_value(&self, title: &str) -> serde_json::Value {
+        let (x0, y0, x1, y1) = self.bounds;
+        let width = (x1 - x0 + 1).max(0) as usize;
+        let height = (y1 - y0 + 1).max(0) as usize;
+        let mut tiles = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                tiles.push(self.tile(x0 + x as i32, y0 + y as i32));
+            }
+        }
+        let goals: Vec<serde_json::Value> = self
+            .goals
+            .iter()
+            .map(|g| {
+                serde_json::json!({
+                    "x": g.x - x0,
+                    "y": g.y - y0,
+                    "warp": g.warp,
+                    "secret": g.secret,
+                })
+            })
+            .collect();
+        let monsters: Vec<serde_json::Value> = self
+            .monsters
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "x": m.x - x0,
+                    "y": m.y - y0,
+                    "kind": m.kind,
+                    "centered": m.centered,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "version": 2,
+            "title": title,
+            "width": width,
+            "height": height,
+            "origin": [x0, y0],
+            "tiles": tiles,
+            "player_start": [self.player_start.0 - x0, self.player_start.1 - y0],
+            "goals": goals,
+            "monsters": monsters,
+            "cell_scale": self.cell_scale,
+        })
+    }
+
+    /// Parse the editor's own JSON format. Unlike the original assets this
+    /// accepts any size up to the runtime map and keeps explicit object tables.
+    pub fn from_editor_value(json: &serde_json::Value) -> Result<Level, String> {
+        if json.get("version").and_then(serde_json::Value::as_u64) != Some(2) {
+            return Err("unsupported editor level version".to_string());
+        }
+        let width = json
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("editor level is missing width")? as usize;
+        let height = json
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("editor level is missing height")? as usize;
+        if !(1..=MAP_W).contains(&width) || !(1..=MAP_H).contains(&height) {
+            return Err(format!("invalid editor level size {width}x{height}"));
+        }
+        let origin = json
+            .get("origin")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("editor level is missing origin")?;
+        let x0 = origin
+            .first()
+            .and_then(serde_json::Value::as_i64)
+            .ok_or("invalid editor origin x")? as i32;
+        let y0 = origin
+            .get(1)
+            .and_then(serde_json::Value::as_i64)
+            .ok_or("invalid editor origin y")? as i32;
+        let x1 = x0 + width as i32 - 1;
+        let y1 = y0 + height as i32 - 1;
+        if x0 < 0 || y0 < 0 || x1 >= MAP_W as i32 || y1 >= MAP_H as i32 {
+            return Err("editor level does not fit the runtime map".to_string());
+        }
+
+        let values = json
+            .get("tiles")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("editor level is missing tiles")?;
+        if values.len() != width * height {
+            return Err(format!(
+                "expected {} editor tiles, got {}",
+                width * height,
+                values.len()
+            ));
+        }
+        let mut tiles = vec![T_WALL_FIRST; MAP_LEN];
+        for (i, value) in values.iter().enumerate() {
+            let tile = value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| format!("editor tile {i} is not a byte"))?;
+            let x = x0 + (i % width) as i32;
+            let y = y0 + (i / width) as i32;
+            tiles[y as usize * MAP_W + x as usize] = tile;
+        }
+
+        let bounds = (x0, y0, x1, y1);
+        let player_start = json
+            .get("player_start")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|p| {
+                let x = p.first()?.as_i64()? as i32;
+                let y = p.get(1)?.as_i64()? as i32;
+                Some((x + x0, y + y0))
+            })
+            .unwrap_or_else(|| find_open_tile(&tiles, bounds).unwrap_or((x0 + 2, y0 + 2)));
+        let player_start = (player_start.0.clamp(x0, x1), player_start.1.clamp(y0, y1));
+
+        let mut goals = Vec::new();
+        if let Some(list) = json.get("goals").and_then(serde_json::Value::as_array) {
+            for (i, g) in list.iter().enumerate() {
+                let x = g
+                    .get("x")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| format!("goal {i} has no x"))? as i32
+                    + x0;
+                let y = g
+                    .get("y")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| format!("goal {i} has no y"))? as i32
+                    + y0;
+                let warp = g
+                    .get("warp")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as usize);
+                goals.push(Goal {
+                    x: x.clamp(x0, x1),
+                    y: y.clamp(y0, y1),
+                    warp,
+                    secret: g
+                        .get("secret")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        }
+
+        let mut monsters = Vec::new();
+        if let Some(list) = json.get("monsters").and_then(serde_json::Value::as_array) {
+            for (i, m) in list.iter().enumerate() {
+                let x = m
+                    .get("x")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| format!("monster {i} has no x"))? as i32
+                    + x0;
+                let y = m
+                    .get("y")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| format!("monster {i} has no y"))? as i32
+                    + y0;
+                let kind = m
+                    .get("kind")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("monster {i} has no kind"))?
+                    .min(7) as u8;
+                let centered = m
+                    .get("centered")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                // Centered editor monsters keep their whole footprint inside
+                // the level even when clicked close to an edge.
+                let margin = if centered {
+                    MonsterSpawn::size(kind) / 2
+                } else {
+                    0
+                };
+                monsters.push(MonsterSpawn {
+                    x: x.clamp(
+                        x0 + margin.min((x1 - x0) / 2),
+                        x1 - margin.min((x1 - x0) / 2),
+                    ),
+                    y: y.clamp(
+                        y0 + margin.min((y1 - y0) / 2),
+                        y1 - margin.min((y1 - y0) / 2),
+                    ),
+                    kind,
+                    centered,
+                });
+            }
+        }
+
+        Ok(Level {
+            tiles,
+            player_start,
+            goals,
+            monsters,
+            bounds,
+            cell_scale: json
+                .get("cell_scale")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1)
+                .clamp(1, 4) as i32,
+        })
+    }
+
+    pub fn to_editor_json(&self, title: &str) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.to_editor_value(title))
+            .map_err(|e| format!("failed to encode editor level: {e}"))
+    }
+
+    pub fn from_editor_json(bytes: &[u8]) -> Result<Level, String> {
+        let json: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid editor level JSON: {e}"))?;
+        Self::from_editor_value(&json)
     }
 
     #[inline]
@@ -425,6 +702,105 @@ pub fn load_level(index: usize) -> Result<Level, String> {
     }
     let raw = ORIGINAL_LEVELS[index % ORIGINAL_LEVELS.len()];
     Level::from_json(raw).map_err(|e| format!("level{}.json: {}", index + 1, e))
+}
+
+// ---------------------------------------------------------------------------
+// Editor-created levels
+// ---------------------------------------------------------------------------
+
+/// Saved editor levels live outside the embedded original/Watabou assets, so
+/// editing a bundled level can never change the shipped data.
+pub fn custom_level_dir() -> PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("assets")
+        .join("custom")
+}
+
+/// Sorted list of `assets/custom/*.json` files.
+pub fn custom_level_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(custom_level_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+pub fn custom_level_count() -> usize {
+    custom_level_files().len()
+}
+
+fn custom_level_title(path: &Path) -> String {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|json| {
+            json.get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("CUSTOM")
+                .to_string()
+        })
+}
+
+pub fn custom_level_name(index: usize) -> String {
+    custom_level_files()
+        .get(index)
+        .map(|p| custom_level_title(p))
+        .unwrap_or_else(|| "--".to_string())
+}
+
+pub fn load_custom_level(index: usize) -> Result<Level, String> {
+    let path = custom_level_files()
+        .get(index)
+        .cloned()
+        .ok_or_else(|| "no saved editor level at that index".to_string())?;
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    Level::from_editor_json(&bytes)
+}
+
+/// Write a new custom level. Existing files are never overwritten: repeated
+/// saves create `NAME_2.json`, `NAME_3.json`, and so on.
+pub fn save_custom_level(title: &str, level: &Level) -> Result<PathBuf, String> {
+    let dir = custom_level_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let base = if clean.is_empty() {
+        "LEVEL".to_string()
+    } else {
+        clean
+    };
+    let mut path = dir.join(format!("{base}.json"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{base}_{n}.json"));
+        n += 1;
+    }
+    let json = level.to_editor_json(title)?;
+    std::fs::write(&path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 // The npm asset step downloads these before `cargo build`; `build.rs` turns
@@ -856,7 +1232,12 @@ pub fn load_watabou_asset(index: usize, level_index: usize) -> Result<Level, Str
                         taken.pop(); // undo the candidate footprint
                         continue;
                     }
-                    monsters.push(MonsterSpawn { x, y, kind: wanted });
+                    monsters.push(MonsterSpawn {
+                        x,
+                        y,
+                        kind: wanted,
+                        centered: false,
+                    });
                     if footprint >= 4 {
                         large_spawns += 1;
                     }
@@ -887,7 +1268,12 @@ pub fn load_watabou_asset(index: usize, level_index: usize) -> Result<Level, Str
                 &mut reserved,
                 Some(((px, py), SAFE_START_RADIUS)),
             ) {
-                monsters.push(MonsterSpawn { x, y, kind: 0 });
+                monsters.push(MonsterSpawn {
+                    x,
+                    y,
+                    kind: 0,
+                    centered: false,
+                });
                 break;
             }
         }
@@ -899,7 +1285,12 @@ pub fn load_watabou_asset(index: usize, level_index: usize) -> Result<Level, Str
                 let dx = x - px;
                 let dy = y - py;
                 if (dx * dx + dy * dy) as f32 >= safe_sq && can_place(&tiles, x, y, 2) {
-                    monsters.push(MonsterSpawn { x, y, kind: 0 });
+                    monsters.push(MonsterSpawn {
+                        x,
+                        y,
+                        kind: 0,
+                        centered: false,
+                    });
                     break 'search;
                 }
             }
@@ -2017,7 +2408,12 @@ fn build_candidate(seed: u64, level_index: usize, size: DungeonSize) -> Candidat
                     &mut taken,
                     Some(((px, py), 6.0)),
                 ) {
-                    monsters.push(MonsterSpawn { x, y, kind: k });
+                    monsters.push(MonsterSpawn {
+                        x,
+                        y,
+                        kind: k,
+                        centered: false,
+                    });
                     placed = true;
                     break;
                 }
@@ -2622,5 +3018,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn editor_level_json_round_trips_objects_and_origin() {
+        let mut level = Level::blank_level(32, 48).unwrap();
+        level.set_tile(4, 6, T_KEY);
+        level.player_start = (3, 4);
+        level.goals.push(Goal {
+            x: 10,
+            y: 12,
+            warp: Some(7),
+            secret: true,
+        });
+        level.monsters.push(MonsterSpawn {
+            x: 8,
+            y: 9,
+            kind: 4,
+            centered: true,
+        });
+        level.cell_scale = 3;
+
+        let json = level.to_editor_json("ROUNDTRIP").unwrap();
+        let back = Level::from_editor_json(json.as_bytes()).unwrap();
+        assert_eq!(back.bounds, level.bounds);
+        assert_eq!(back.tiles, level.tiles);
+        assert_eq!(back.player_start, level.player_start);
+        assert_eq!(back.cell_scale, level.cell_scale);
+        assert!(
+            back.goals
+                .iter()
+                .any(|g| g.x == 10 && g.y == 12 && g.warp == Some(7) && g.secret)
+        );
+        assert!(
+            back.monsters
+                .iter()
+                .any(|m| m.x == 8 && m.y == 9 && m.kind == 4 && m.centered)
+        );
+
+        let mut shifted = level.to_editor_value("SHIFTED");
+        shifted["origin"] = serde_json::json!([20, 30]);
+        let shifted = Level::from_editor_value(&shifted).unwrap();
+        assert_eq!(shifted.bounds, (20, 30, 51, 77));
+        assert_eq!(shifted.tile(23, 33), level.tile(3, 3));
+        assert_eq!(
+            shifted.player_start,
+            (level.player_start.0 + 20, level.player_start.1 + 30)
+        );
+    }
+
+    #[test]
+    fn custom_level_saves_never_overwrite() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = format!(
+            "EDITOR_TEST_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let level = Level::blank_level(16, 16).unwrap();
+        let first = save_custom_level(&base, &level).unwrap();
+        let second = save_custom_level(&base, &level).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.exists());
+        assert!(second.exists());
+        assert_eq!(first.file_stem().unwrap().to_str().unwrap(), base);
+        assert_eq!(
+            second.file_stem().unwrap().to_str().unwrap(),
+            format!("{base}_2")
+        );
+
+        let a = Level::from_editor_json(&std::fs::read(&first).unwrap()).unwrap();
+        let b = Level::from_editor_json(&std::fs::read(&second).unwrap()).unwrap();
+        assert_eq!(a.tiles, b.tiles);
+
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
     }
 }

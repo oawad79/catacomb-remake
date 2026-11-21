@@ -975,7 +975,6 @@ impl Gfx {
         }
 
         self.device.cmd_end_render_pass(cmd);
-
         // Optional readback: copy the finished image into a host buffer so the
         // dev tools can inspect a frame without relying on GDI capture.
         let capture = self.capture_path.is_some() && self.frame_count >= self.capture_after;

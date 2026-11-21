@@ -4,7 +4,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::art::*;
 use crate::game::{
-    BODY_MAX, ConfigRow, EffectKind, Game, Mode, PaintTheme, TitleRow, VIRTUAL_H, VIRTUAL_W,
+    BODY_MAX, ConfigRow, EDITOR_BOTTOM, EDITOR_BRUSHES, EDITOR_BUTTON_Y, EDITOR_PALETTE_CELL,
+    EDITOR_PANEL_W, EDITOR_PANEL_X, EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP, EditorBrush,
+    EditorRow, EditorSource, EffectKind, Game, Mode, PaintTheme, TILE_PX, TitleRow, VIRTUAL_H,
+    VIRTUAL_W, editor_palette_cell,
 };
 use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
 
@@ -111,8 +114,13 @@ impl Batch {
     /// is drawn at 2x scale (80 virtual pixels) centred on the creature; the
     /// sprite itself sits centred inside the cell at its native size.
     pub fn monster_cell(&mut self, x: f32, y: f32, frame: u32, color: [f32; 4]) {
+        self.monster_cell_scaled(x, y, frame, MON_CELL as f32 * 2.0, color);
+    }
+
+    /// Draw the same padded monster cell at an arbitrary virtual size. The
+    /// editor uses 40px thumbnails so a whole spawn footprint stays readable.
+    pub fn monster_cell_scaled(&mut self, x: f32, y: f32, frame: u32, size: f32, color: [f32; 4]) {
         let (uv0, uv1) = monster_cell_uv(frame);
-        let size = MON_CELL as f32 * 2.0;
         push_quad(&mut self.atlas, x, y, size, size, uv0, uv1, color);
     }
 
@@ -171,6 +179,10 @@ pub fn build(game: &Game, b: &mut Batch) {
         Mode::Title => draw_title(game, b),
         Mode::Config => {
             draw_config(game, b);
+            return;
+        }
+        Mode::Editor => {
+            draw_editor(game, b);
             return;
         }
         _ => draw_world(game, b),
@@ -845,6 +857,19 @@ fn draw_menu_backdrop(game: &Game, b: &mut Batch, darken: f32, splash_pattern: b
             } else {
                 ((1.0 - d) * 0.72).clamp(0.18, 0.66)
             };
+            // Forest walls are just the tree sprite with transparent gaps, so
+            // give the menu backdrop a floor layer for those gaps to reveal.
+            if matches!(game.theme, PaintTheme::Forest) {
+                let floor_variant = ((tx + ty * 2).rem_euclid(4)) as u32;
+                b.cell(
+                    tx as f32 * 16.0,
+                    ty as f32 * 16.0,
+                    16.0,
+                    16.0,
+                    CELL_FOREST_FLOOR + floor_variant,
+                    [l * 0.38, l * 0.55, l * 0.36, 1.0],
+                );
+            }
             let (cell, color) = match game.theme {
                 PaintTheme::Catacomb => {
                     let variant = if splash_pattern {
@@ -935,6 +960,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
             TitleRow::Mode => "MODE",
             TitleRow::Level => "LEVEL",
             TitleRow::Config => "CONFIG",
+            TitleRow::Editor => "EDITOR",
             TitleRow::Start => "START",
         };
         let label_color = if focused { WHITE_F } else { LGRAY_F };
@@ -950,6 +976,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
                 format!("<  {:0width$}  >", game.title_choice + 1, width = digits)
             }
             TitleRow::Config => "PAINT / LEVEL ART".to_string(),
+            TitleRow::Editor => "DRAW / PLACE MONSTERS".to_string(),
             TitleRow::Start => "PRESS FIRE / ENTER".to_string(),
         };
         let value_color = if focused {
@@ -1075,9 +1102,444 @@ fn draw_config(game: &Game, b: &mut Batch) {
 
     b.text_center(
         VIRTUAL_W * 0.5,
-        py + ph - 16.0,
+        py + ph - 30.0,
         1.0,
-        "UP / DOWN SELECT     LEFT / RIGHT OR FIRE CHANGE     ESC BACK",
+        "UP/DOWN SELECT    LEFT/RIGHT CHANGE",
         [0.64, 0.68, 0.76, 1.0],
     );
+    b.text_center(
+        VIRTUAL_W * 0.5,
+        py + ph - 15.0,
+        1.0,
+        "FIRE TOGGLE    ESC BACK",
+        [0.64, 0.68, 0.76, 1.0],
+    );
+}
+
+/// Level editor: a flat, unlit tile canvas on the left and a vertical settings
+/// panel on the right. The map is the editor's owned `Game::level` copy, never
+/// the embedded asset bytes.
+fn draw_editor(game: &Game, b: &mut Batch) {
+    let cam_x = game.editor.cam.0;
+    let cam_y = game.editor.cam.1;
+    let view_w = EDITOR_PANEL_X;
+    let view_h = VIRTUAL_H - EDITOR_TOP - EDITOR_BOTTOM;
+    let (bx0, by0, bx1, by1) = game.level.bounds;
+
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+
+    let tx0 = (cam_x / TILE_PX).floor() as i32 - 1;
+    let ty0 = (cam_y / TILE_PX).floor() as i32 - 1;
+    let tx1 = tx0 + (view_w / TILE_PX).ceil() as i32 + 2;
+    let ty1 = ty0 + (view_h / TILE_PX).ceil() as i32 + 2;
+
+    // ---- tiles ----
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            if tx < bx0 || ty < by0 || tx > bx1 || ty > by1 {
+                continue;
+            }
+            let sx = tx as f32 * TILE_PX - cam_x;
+            let sy = ty as f32 * TILE_PX - cam_y + EDITOR_TOP;
+            let t = game.level.tile(tx, ty);
+            let variant = (Canvas::hash(tx, ty, 0x51ed) >> 4) & 3;
+            let floor = match game.theme {
+                PaintTheme::Catacomb => CELL_FLOOR + variant,
+                PaintTheme::Forest => CELL_FOREST_FLOOR + variant,
+            };
+            b.cell(sx, sy, TILE_PX, TILE_PX, floor, shade(0.92));
+            if let Some(kind) = Level::item_kind(t) {
+                b.cell(sx, sy, TILE_PX, TILE_PX, CELL_ITEM + kind as u32, WHITE_F);
+            }
+            if Level::is_solid_tile(t) {
+                b.cell(
+                    sx,
+                    sy,
+                    TILE_PX,
+                    TILE_PX,
+                    wall_cell(t, game.theme, variant),
+                    WHITE_F,
+                );
+            }
+        }
+    }
+
+    // ---- grid and map outline ----
+    let grid = [0.62, 0.68, 0.78, 0.18];
+    for tx in tx0..=tx1 {
+        let sx = tx as f32 * TILE_PX - cam_x;
+        if sx <= view_w {
+            b.cell(sx, EDITOR_TOP, 1.0, view_h, CELL_WHITE, grid);
+        }
+    }
+    for ty in ty0..=ty1 {
+        let sy = ty as f32 * TILE_PX - cam_y + EDITOR_TOP;
+        if sy >= EDITOR_TOP && sy <= VIRTUAL_H - EDITOR_BOTTOM {
+            b.cell(0.0, sy, view_w, 1.0, CELL_WHITE, grid);
+        }
+    }
+    let map_x = bx0 as f32 * TILE_PX - cam_x;
+    let map_y = by0 as f32 * TILE_PX - cam_y + EDITOR_TOP;
+    let map_w = (bx1 - bx0 + 1) as f32 * TILE_PX;
+    let map_h = (by1 - by0 + 1) as f32 * TILE_PX;
+    let edge = [0.35, 0.95, 1.0, 0.85];
+    b.cell(map_x, map_y, map_w, 1.0, CELL_WHITE, edge);
+    b.cell(map_x, map_y + map_h - 1.0, map_w, 1.0, CELL_WHITE, edge);
+    b.cell(map_x, map_y, 1.0, map_h, CELL_WHITE, edge);
+    b.cell(map_x + map_w - 1.0, map_y, 1.0, map_h, CELL_WHITE, edge);
+
+    // ---- goals and player start ----
+    for g in &game.level.goals {
+        let sx = g.x as f32 * TILE_PX - cam_x - 8.0;
+        let sy = g.y as f32 * TILE_PX - cam_y + EDITOR_TOP - 8.0;
+        if sx < -32.0 || sx > view_w || sy < EDITOR_TOP - 32.0 || sy > VIRTUAL_H {
+            continue;
+        }
+        let cell = if g.secret { CELL_SECRET } else { CELL_TELEPORT };
+        b.cell(sx, sy, 32.0, 32.0, cell, WHITE_F);
+    }
+    let (px, py) = game.level.player_start;
+    b.cell(
+        px as f32 * TILE_PX - cam_x - 8.0,
+        py as f32 * TILE_PX - cam_y + EDITOR_TOP - 8.0,
+        32.0,
+        32.0,
+        CELL_PLAYER,
+        CYAN_F,
+    );
+
+    // ---- monster spawn markers ----
+    for m in &game.level.monsters {
+        let (mx, my) = m.center();
+        let cx = mx * TILE_PX - cam_x;
+        let cy = my * TILE_PX - cam_y + EDITOR_TOP;
+        if cx < -24.0 || cx > view_w + 24.0 || cy < EDITOR_TOP - 24.0 || cy > VIRTUAL_H {
+            continue;
+        }
+        let size = 28.0;
+        b.monster_cell_scaled(
+            cx - size * 0.5,
+            cy - size * 0.5,
+            monster_frame_index(m.kind, 0),
+            size,
+            WHITE_F,
+        );
+    }
+
+    // ---- hovered tile ----
+    if let Some((tx, ty)) = game.editor.hover {
+        let sx = tx as f32 * TILE_PX - cam_x;
+        let sy = ty as f32 * TILE_PX - cam_y + EDITOR_TOP;
+        let glow = [1.0, 1.0, 0.25, 0.22];
+        b.cell(sx, sy, TILE_PX, TILE_PX, CELL_WHITE, glow);
+        let border = [1.0, 1.0, 0.25, 0.95];
+        b.cell(sx, sy, TILE_PX, 1.0, CELL_WHITE, border);
+        b.cell(sx, sy + TILE_PX - 1.0, TILE_PX, 1.0, CELL_WHITE, border);
+        b.cell(sx, sy, 1.0, TILE_PX, CELL_WHITE, border);
+        b.cell(sx + TILE_PX - 1.0, sy, 1.0, TILE_PX, CELL_WHITE, border);
+    }
+
+    draw_editor_header(game, b);
+    draw_editor_panel(game, b);
+
+    // ---- bottom status strip ----
+    let sy = VIRTUAL_H - EDITOR_BOTTOM;
+    b.cell(
+        0.0,
+        sy,
+        VIRTUAL_W,
+        EDITOR_BOTTOM,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    panel_border(b, 0.0, sy, VIRTUAL_W, EDITOR_BOTTOM);
+    let status = if game.message_t > 0.0 && !game.message.is_empty() {
+        game.message.clone()
+    } else {
+        "UP / DOWN SELECT   LEFT / RIGHT CHANGE   ENTER ACTIVATE".to_string()
+    };
+    b.text(6.0, sy + 3.0, 0.85, &status, LGRAY_F);
+    b.text(
+        6.0,
+        sy + 15.0,
+        0.85,
+        "LMB PAINT   RMB ERASE   WASD PAN   ESC MENU",
+        [0.58, 0.63, 0.7, 1.0],
+    );
+    if let Some((tx, ty)) = game.editor.hover {
+        let s = format!("X {:03} Y {:03}", tx - bx0, ty - by0);
+        b.text(VIRTUAL_W - 96.0, sy + 15.0, 0.85, &s, CYAN_F);
+    }
+}
+
+fn editor_source_label(source: EditorSource) -> &'static str {
+    match source {
+        EditorSource::New => "NEW",
+        EditorSource::Original => "ORIGINAL",
+        EditorSource::Watabou => "WATABOU",
+        EditorSource::Custom => "CUSTOM",
+    }
+}
+
+fn draw_editor_header(game: &Game, b: &mut Batch) {
+    b.cell(
+        0.0,
+        0.0,
+        EDITOR_PANEL_X,
+        EDITOR_TOP,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    panel_border(b, 0.0, 0.0, EDITOR_PANEL_X, EDITOR_TOP);
+    let (width, height) = game.editor_dimensions();
+    let header = format!(
+        "{} {}x{}",
+        editor_source_label(game.editor.source),
+        width,
+        height
+    );
+    b.text(6.0, 6.0, 1.4, "LEVEL EDITOR", YELLOW_F);
+    b.text(160.0, 7.0, 0.9, &header, LGRAY_F);
+}
+
+/// Compact settings panel. Each row puts its label above its value, and the
+/// brush grid is clickable instead of being cycled with arrow keys.
+fn draw_editor_panel(game: &Game, b: &mut Batch) {
+    let x = EDITOR_PANEL_X;
+    let w = EDITOR_PANEL_W;
+    let h = VIRTUAL_H - EDITOR_BOTTOM;
+    b.cell(x, 0.0, w, h, CELL_BLACK, [0.0, 0.0, 0.0, 1.0]);
+    panel_border(b, x, 0.0, w, h);
+
+    b.text_center(x + w * 0.5, 3.0, 1.1, "SETTINGS", YELLOW_F);
+    b.cell(
+        x + 8.0,
+        14.0,
+        w - 16.0,
+        1.0,
+        CELL_WHITE,
+        [0.42, 0.38, 0.30, 1.0],
+    );
+    let name = if game.editor.dirty {
+        format!("{}*", game.editor.current_name)
+    } else {
+        game.editor.current_name.clone()
+    };
+    b.text_center(x + w * 0.5, 18.0, 0.8, &name, LGRAY_F);
+
+    let count = game.editor.source_count();
+    let level_value = if count == 0 {
+        "--".to_string()
+    } else {
+        format!("{:03}/{:03}", game.editor.source_index + 1, count)
+    };
+    let is_new = game.editor.source == EditorSource::New;
+    let width_value = if is_new {
+        format!("< {:3} >", game.editor.new_width)
+    } else {
+        format!("{:3} FIXED", game.editor_dimensions().0)
+    };
+    let height_value = if is_new {
+        format!("< {:3} >", game.editor.new_height)
+    } else {
+        format!("{:3} FIXED", game.editor_dimensions().1)
+    };
+
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_ROW_Y,
+        w,
+        "SOURCE",
+        &format!("< {} >", editor_source_label(game.editor.source)),
+        game.editor.focused_row() == EditorRow::Source,
+    );
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_ROW_Y + EDITOR_ROW_STEP,
+        w,
+        "LEVEL",
+        &format!("< {level_value} >"),
+        game.editor.focused_row() == EditorRow::Level,
+    );
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_ROW_Y + EDITOR_ROW_STEP * 2.0,
+        w,
+        "WIDTH",
+        &width_value,
+        game.editor.focused_row() == EditorRow::Width,
+    );
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_ROW_Y + EDITOR_ROW_STEP * 3.0,
+        w,
+        "HEIGHT",
+        &height_value,
+        game.editor.focused_row() == EditorRow::Height,
+    );
+
+    // Clickable brush palette: one icon per brush, highlighted when selected.
+    b.text_center(x + w * 0.5, 128.0, 0.9, "BRUSH PALETTE", YELLOW_F);
+    for (index, brush) in EDITOR_BRUSHES.iter().enumerate() {
+        let (ix, iy) = editor_palette_cell(index);
+        if index == game.editor.brush_index {
+            b.cell(
+                ix - 2.0,
+                iy - 2.0,
+                EDITOR_PALETTE_CELL + 4.0,
+                EDITOR_PALETTE_CELL + 4.0,
+                CELL_WHITE,
+                [1.0, 0.9, 0.2, 0.85],
+            );
+        } else {
+            b.cell(
+                ix - 1.0,
+                iy - 1.0,
+                EDITOR_PALETTE_CELL + 2.0,
+                EDITOR_PALETTE_CELL + 2.0,
+                CELL_WHITE,
+                [0.25, 0.28, 0.32, 0.9],
+            );
+        }
+        b.cell(
+            ix,
+            iy,
+            EDITOR_PALETTE_CELL,
+            EDITOR_PALETTE_CELL,
+            CELL_BLACK,
+            [0.95, 0.95, 0.95, 1.0],
+        );
+        draw_editor_brush_icon(b, *brush, ix, iy, EDITOR_PALETTE_CELL);
+    }
+    let selected = format!(
+        "{:02}/{:02} {}",
+        game.editor.brush_index + 1,
+        EDITOR_BRUSHES.len(),
+        game.editor.brush().label()
+    );
+    b.text_center(x + w * 0.5, 226.0, 0.9, &selected, CYAN_F);
+
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_BUTTON_Y,
+        w,
+        "SAVE",
+        "SAVE CUSTOM COPY",
+        game.editor.focused_row() == EditorRow::Save,
+    );
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_BUTTON_Y + EDITOR_ROW_STEP,
+        w,
+        "PLAY",
+        "TEST PLAY",
+        game.editor.focused_row() == EditorRow::Play,
+    );
+    editor_panel_row(
+        b,
+        x,
+        EDITOR_BUTTON_Y + EDITOR_ROW_STEP * 2.0,
+        w,
+        "BACK",
+        "MAIN MENU",
+        game.editor.focused_row() == EditorRow::Back,
+    );
+
+    b.text(x + 8.0, h - 42.0, 0.8, "CLICK: SETTINGS / BRUSH", LGRAY_F);
+    b.text(x + 8.0, h - 30.0, 0.8, "UP/DOWN  SELECT ROW", LGRAY_F);
+    b.text(
+        x + 8.0,
+        h - 18.0,
+        0.8,
+        "LEFT/RIGHT CHANGE   ENTER OK",
+        [0.58, 0.63, 0.7, 1.0],
+    );
+}
+
+fn editor_panel_row(
+    b: &mut Batch,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    value: &str,
+    focused: bool,
+) {
+    if focused {
+        b.cell(
+            x + 4.0,
+            y - 4.0,
+            w - 8.0,
+            24.0,
+            CELL_WHITE,
+            [0.14, 0.17, 0.24, 0.95],
+        );
+        b.text(x + 8.0, y, 0.9, ">", YELLOW_F);
+    }
+    let text_x = x + if focused { 18.0 } else { 8.0 };
+    b.text(
+        text_x,
+        y,
+        0.9,
+        label,
+        if focused { WHITE_F } else { LGRAY_F },
+    );
+    b.text(
+        x + 18.0,
+        y + 9.0,
+        0.9,
+        value,
+        if focused { CYAN_F } else { WHITE_F },
+    );
+}
+
+fn draw_editor_brush_icon(b: &mut Batch, brush: EditorBrush, x: f32, y: f32, size: f32) {
+    if let Some(kind) = brush.monster_kind() {
+        b.monster_cell_scaled(x, y, monster_frame_index(kind, 0), size, WHITE_F);
+        return;
+    }
+    let cell = match brush {
+        EditorBrush::Floor => CELL_FLOOR,
+        EditorBrush::Wall => CELL_WALL,
+        EditorBrush::Crack => CELL_CRACK,
+        EditorBrush::DoorV => CELL_DOOR_V,
+        EditorBrush::DoorH => CELL_DOOR_H,
+        EditorBrush::Teleporter => CELL_TELEPORT,
+        EditorBrush::SecretGate => CELL_SECRET,
+        EditorBrush::Potion => CELL_ITEM,
+        EditorBrush::Scroll => CELL_ITEM + 1,
+        EditorBrush::Key => CELL_ITEM + 2,
+        EditorBrush::Chest => CELL_ITEM + 3,
+        EditorBrush::Player => CELL_PLAYER,
+        _ => CELL_FLOOR,
+    };
+    b.cell(x, y, size, size, cell, WHITE_F);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_builds_a_canvas_and_toolbar() {
+        let mut game = Game::new();
+        game.open_editor();
+        let mut batch = Batch::default();
+        build(&game, &mut batch);
+        assert!(!batch.atlas.is_empty(), "editor drew no tiles");
+        assert!(!batch.font.is_empty(), "editor drew no labels");
+    }
 }

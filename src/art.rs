@@ -46,30 +46,59 @@ pub const WHITE: Rgba = [255, 255, 255, 255];
 
 pub const TRANSPARENT: Rgba = [0, 0, 0, 0];
 
-/// 16x16 nearest-neighbour downsample of the supplied `spruce_1234_summer.png`
-/// sprite (trimmed to its opaque bounds first). This replaces the earlier
-/// procedural canopy so FOREST paint uses the actual pixel-art spruce.
+/// Source-over blend for canvas layers that may themselves be translucent.
+/// The stone tiles are fully opaque, but forest walls are just the tree over a
+/// transparent cell so the floor layer below can show through the gaps.
+fn blend_pixel(dst: Rgba, src: Rgba) -> Rgba {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return src;
+    }
+    let da = dst[3] as u32;
+    let src_w = sa;
+    let dst_w = da * (255 - sa) / 255;
+    let total = src_w + dst_w;
+    if total == 0 {
+        return TRANSPARENT;
+    }
+    let mix =
+        |s: u8, d: u8| -> u8 { ((s as u32 * src_w + d as u32 * dst_w + total / 2) / total) as u8 };
+    [
+        mix(src[0], dst[0]),
+        mix(src[1], dst[1]),
+        mix(src[2], dst[2]),
+        total as u8,
+    ]
+}
+
+/// A single, centred spruce rebuilt from the palette and silhouette of the
+/// supplied `spruce_1234_summer.png`. The raw downsample was asymmetric and,
+/// once mirrored for wall variants, read as two trees side by side. This is one
+/// clean tree with transparent gaps so the woodland floor shows through.
 ///
 /// Palette:
-/// `.` transparent, `s` soft shadow, `d` dark outline, `D` dark green,
-/// `1/2/3/4/5` progressively lighter greens, `h` grey-green highlight.
+/// `.` transparent, `s` soft shadow, `d` dark outline, `D` dark trunk,
+/// `1/2/3/4/5` progressively lighter greens.
 const SPRUCE_ROWS: [&str; 16] = [
-    ".....h2.........",
-    "....5552........",
-    "....h544........",
-    "....5321d.......",
-    "....54442.......",
-    "...342244.......",
-    "...431211d......",
-    "..42331211......",
-    "...1233212......",
-    "..41212242d.....",
-    "..43423423......",
-    ".5215221313d....",
-    ".55525422213....",
-    ".3321522322ss...",
-    ".53dsh42sD21sss.",
-    ".....431ssssssss",
+    ".......dd.......",
+    "......d55d......",
+    ".....d5555d.....",
+    ".....d4554d.....",
+    "....d544455d....",
+    "....d434345d....",
+    "...d54433445d...",
+    "...d43433445d...",
+    "..d5443334445d..",
+    "..d4343334445d..",
+    ".d544333344445d.",
+    ".d434333344445d.",
+    ".d333333344445d.",
+    "......dDDd......",
+    "......dDDd......",
+    ".....ssssss.....",
 ];
 
 // ---------------------------------------------------------------------------
@@ -435,10 +464,11 @@ fn draw_forest_floor(variant: u32) -> Canvas {
     c
 }
 
-/// Map one pixel of the supplied spruce sprite into an RGBA colour, with a
-/// small brightness shift so the sixteen wall ids stay visually distinct.
+/// Map one pixel of the supplied spruce sprite into an RGBA colour. Every wall
+/// id gets its own subtle brightness, but the silhouette is always the same
+/// single tree. Variant 0 keeps the supplied palette exactly.
 fn spruce_pixel(ch: u8, variant: u32) -> Rgba {
-    const BASE: [Rgba; 10] = [
+    const BASE: [Rgba; 9] = [
         TRANSPARENT,          // .
         [13, 20, 26, 77],     // s
         [10, 21, 18, 255],    // d
@@ -448,7 +478,6 @@ fn spruce_pixel(ch: u8, variant: u32) -> Rgba {
         [63, 128, 88, 255],   // 3
         [98, 168, 119, 255],  // 4
         [155, 211, 160, 255], // 5
-        [56, 76, 67, 255],    // h
     ];
     let idx = match ch {
         b'.' => 0,
@@ -460,17 +489,19 @@ fn spruce_pixel(ch: u8, variant: u32) -> Rgba {
         b'3' => 6,
         b'4' => 7,
         b'5' => 8,
-        b'h' => 9,
         _ => 0,
     };
     let c = BASE[idx];
     if c[3] == 0 {
         return TRANSPARENT;
     }
-    // Variant 0 keeps the supplied colours exactly; the others reuse the same
-    // sprite with a subtle day/night shift.
-    const BRIGHTNESS: [f32; 4] = [1.0, 0.88, 1.10, 0.96];
-    let k = BRIGHTNESS[((variant / 4) as usize) % BRIGHTNESS.len()];
+    // Sixteen slightly different light levels replace the old bright/dark
+    // mirroring, so no variant ever reads as a second tree.
+    const LIGHT: [f32; 16] = [
+        1.00, 0.94, 1.07, 0.98, 1.11, 0.91, 1.04, 0.96, 1.14, 0.89, 1.02, 0.93, 1.09, 0.86, 1.05,
+        0.99,
+    ];
+    let k = LIGHT[(variant as usize) % LIGHT.len()];
     [
         (c[0] as f32 * k).min(255.0) as u8,
         (c[1] as f32 * k).min(255.0) as u8,
@@ -483,52 +514,36 @@ fn spruce_pixel(ch: u8, variant: u32) -> Rgba {
     ]
 }
 
-/// A solid tile is the supplied pixel-art spruce standing on dark woodland
-/// ground. Mirroring and a small lightness shift give the sixteen wall ids the
-/// same variation role as the original stone blocks, without redrawing a new tree.
+/// A solid tile is one supplied pixel-art spruce standing on the woodland
+/// floor. The cell is transparent around the tree, so the floor layer already
+/// drawn underneath shows through; there is no mirrored second tree and no
+/// opaque black square behind the sprite.
 fn draw_forest_wall(variant: u32) -> Canvas {
     let mut c = Canvas::new(CELL, CELL);
-    let backgrounds = [
-        [12, 30, 21, 255],
-        [16, 36, 24, 255],
-        [10, 33, 25, 255],
-        [18, 38, 23, 255],
-    ];
-    let bg = backgrounds[((variant / 2) as usize) % backgrounds.len()];
-    c.fill(0, 0, 16, 16, bg);
-    let bg_dark = [
-        (bg[0] as u32 * 3 / 4) as u8,
-        (bg[1] as u32 * 3 / 4) as u8,
-        (bg[2] as u32 * 3 / 4) as u8,
-        255,
-    ];
-    c.dither(0, 0, 16, 16, bg_dark, 11, variant * 13 + 5);
 
-    let flip = variant & 1 == 1;
-    for y in 0..CELL as usize {
-        let row = SPRUCE_ROWS[y].as_bytes();
-        for x in 0..CELL as usize {
-            let src = if flip { CELL as usize - 1 - x } else { x };
-            let p = spruce_pixel(row[src], variant);
+    // A soft, translucent pool of shade under the trunk. It stays inside the
+    // lower middle so the tile corners remain fully transparent.
+    for y in 9..16 {
+        for x in 1..15 {
+            let dx = (x - 8) as f32 / 6.5;
+            let dy = (y - 15) as f32 / 2.2;
+            let d = dx * dx + dy * dy;
+            if d <= 1.0 {
+                let alpha = (70.0 * (1.0 - d * 0.45)) as u8;
+                let old = c.get(x, y);
+                c.set(x, y, blend_pixel(old, [10, 20, 14, alpha]));
+            }
+        }
+    }
+
+    for (y, row) in SPRUCE_ROWS.iter().enumerate() {
+        for (x, &ch) in row.as_bytes().iter().enumerate() {
+            let p = spruce_pixel(ch, variant);
             if p[3] == 0 {
                 continue;
             }
-            // Blend the sprite's soft shadow over the background instead of
-            // punching a hole through the wall.
-            if p[3] < 255 {
-                let old = c.get(x as i32, y as i32);
-                let a = p[3] as u32;
-                let inv = 255 - a;
-                let blended = [
-                    ((p[0] as u32 * a + old[0] as u32 * inv) / 255) as u8,
-                    ((p[1] as u32 * a + old[1] as u32 * inv) / 255) as u8,
-                    ((p[2] as u32 * a + old[2] as u32 * inv) / 255) as u8,
-                    255,
-                ];
-                c.set(x as i32, y as i32, blended);
-            } else {
-                c.set(x as i32, y as i32, p);
-            }
+            let old = c.get(x as i32, y as i32);
+            c.set(x as i32, y as i32, blend_pixel(old, p));
         }
     }
     c
@@ -608,15 +623,19 @@ fn draw_wall(variant: u32) -> Canvas {
 
 fn draw_letter(letter: u8, base: Canvas) -> Canvas {
     let mut c = base;
-    // Darken first so the glyph pops.
+    // Darken first so the glyph pops. Transparent pixels stay transparent:
+    // forest walls let the floor show through the gaps around the tree.
     for y in 0..16 {
         for x in 0..16 {
             let p = c.get(x, y);
+            if p[3] == 0 {
+                continue;
+            }
             let d = [
                 (p[0] as u32 * 2 / 3) as u8,
                 (p[1] as u32 * 2 / 3) as u8,
                 (p[2] as u32 * 2 / 3) as u8,
-                255,
+                p[3],
             ];
             c.set(x, y, d);
         }
@@ -634,9 +653,23 @@ fn draw_letter(letter: u8, base: Canvas) -> Canvas {
     c
 }
 
-/// Engraved letters in forest levels are carved into a tree trunk.
+/// Engraved letters in forest levels are carved into a small dark plaque hung
+/// on the single tree, rather than an opaque square covering the whole tile.
 fn draw_forest_letter(letter: u8, variant: u32) -> Canvas {
-    draw_letter(letter, draw_forest_wall(variant))
+    let mut c = draw_forest_wall(variant);
+    for y in 4..13 {
+        for x in 3..13 {
+            let edge = x == 3 || x == 12 || y == 4 || y == 12;
+            let plaque = if edge {
+                [24, 52, 36, 230]
+            } else {
+                [10, 26, 18, 205]
+            };
+            let old = c.get(x, y);
+            c.set(x, y, blend_pixel(old, plaque));
+        }
+    }
+    draw_letter(letter, c)
 }
 
 /// A two-tile teleporter, drawn as a whirling stone arch. Rendered stretched
@@ -1138,11 +1171,15 @@ mod tests {
         assert_ne!(draw_wall(0).px, draw_forest_wall(0).px);
         assert_ne!(draw_floor(0).px, draw_forest_floor(0).px);
 
-        // Variant 0 uses the supplied spruce exactly: its tip and upper crown
-        // are the source sprite's grey-green and pale-green pixels.
+        // Variant 0 uses the supplied spruce exactly. There is one centred
+        // tree: a dark outline at the tip and pale-green crown above it, with
+        // transparent corners so the forest floor remains visible.
         let spruce = draw_forest_wall(0);
-        assert_eq!(spruce.get(5, 0), [56, 76, 67, 255]);
-        assert_eq!(spruce.get(5, 1), [155, 211, 160, 255]);
+        assert_eq!(spruce.get(0, 0), TRANSPARENT);
+        assert_eq!(spruce.get(15, 0), TRANSPARENT);
+        assert_eq!(spruce.get(7, 0), [10, 21, 18, 255]);
+        assert_eq!(spruce.get(7, 1), [155, 211, 160, 255]);
+        assert_eq!(draw_forest_letter(b'a', 0).get(0, 0), TRANSPARENT);
 
         for count in [4u32, 16, 10] {
             let mut seen = std::collections::HashSet::new();
