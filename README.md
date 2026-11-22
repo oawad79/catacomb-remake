@@ -62,10 +62,16 @@ only when its pool is empty.
 | Mouse click (designer templates) | Copy an original game monster or a saved monster into a new work-in-progress monster |
 | Mouse click (designer options) | Toggle Original/Watabou auto-add or lower/raise severity |
 | DELETE row (designer) | Delete the selected saved monster; original game monsters are read-only |
-| IMAGE button (designer) | Open a native file dialog and import an image or spritesheet |
+| IMAGE control (designer) | Open a native file dialog and import an image or spritesheet |
 | Drop an image file (designer) | Import it directly into the currently selected 64x64 frame |
 | Enter (designer) | Save the current monster |
-| Esc (designer) | Return to the main menu |
+| SOUND row (title / designer) | Open the PC-speaker sound generator |
+| Name / note-score rows (generator) | Focus the text row; type to edit it |
+| Up / Down (generator) | Select an original or saved sound from the list |
+| Left / Right (generator) | Lower/raise the focused priority or tick count |
+| PREVIEW / SAVE / ASSIGN / DELETE (generator) | Hear the draft, store it as a new sound, attach it to the monster, or remove a saved sound |
+| Enter (generator) | Save the current sound draft |
+| Esc (designer / generator) | Return to the previous screen |
 | Esc (editor / playtest) | Close the editor / return from a test run |
 
 An interactive launch opens on an animated splash screen made from the game's
@@ -93,7 +99,9 @@ returns
 here. Paint is cosmetic only: level layouts,
 collision, spawning and gameplay never change. Esc also returns here from
 configuration. Select MONSTER and press Fire or Enter to open the sprite
-designer. Select START and press Fire or Enter to begin.
+designer. Select SOUND to open the PC-speaker sound generator, either to make a
+standalone effect or to build a voice for a monster. Select START and press Fire
+or Enter to begin.
 
 Select EDITOR and press Fire or Enter to open the level editor. The compact
 settings panel is on the right, with its rows stacked vertically in the same
@@ -123,18 +131,19 @@ original 16x16 editor while keeping the same on-screen size. A grid line marks e
 eighth cell, transparent pixels show a checkerboard, and a 17-swatch palette
 offers X/eraser plus the full 16-colour EGA set. A live preview plays the whole
 animation, and a template grid lists the eight original game monsters first,
-followed by one slot per saved monster, regardless of its frame count. The
-controls are compact raised buttons with only their value printed inside: the
-name field spans the top, the behavior selector and DELETE share the next row,
-and SAVE / CLEAR / LOAD / IMAGE / BACK form one tight row near the bottom. SAVE,
-LOAD and IMAGE are green, CLEAR and DELETE are red, and the pointer lights up the
-button it is over. Left-click paints, right-click erases, and the eraser can also
-be selected from the palette.
+followed by one slot per saved monster, regardless of its frame count. Controls
+are flat terminal-style text with a thin rule under the focused or hovered item;
+there are no raised boxes. The name field spans the top, the behavior selector
+and DELETE share the next row, the SOUND selector sits just below them, and
+SAVE / CLEAR / LOAD / IMAGE / BACK form one tight row near the bottom. Destructive
+items are red, and hovering lights up the text instead of a plastic-looking face.
+Left-click paints, right-click erases, and the eraser can also be selected from
+the palette.
 
 The FRAMES strip below the canvas can hold up to eight frames. Click a thumbnail
 to make it the frame you paint; clicking `+` duplicates the last frame and `x`
-removes the selected one (at least one frame always remains). The SPEED arrow
-buttons set a 1..8 rank: 1 holds each frame for a full second for slow animation,
+removes the selected one (at least one frame always remains). The SPEED arrows
+set a 1..8 rank: 1 holds each frame for a full second for slow animation,
 while 8 switches at the original game's 30 Hz. Duplicating first makes it
 easy to draw a walk cycle by moving a limb or changing a colour one frame at a
 time. Importing an image writes into the selected frame (and the following
@@ -153,7 +162,11 @@ are stored in the monster's JSON file alongside its artwork and behaviour.
 
 Click NAME and type to rename the monster (Enter saves), click BEHAVIOR to cycle
 through the eight original monster kinds that supply its speed, damage, shooting
-and footprint, and click LOAD to cycle through previously saved sprites. To start
+and footprint, and click SOUND to open the generator. The generator can assign
+separate sounds for DETECT (monster sees the player), CHASE (monster starts
+running after the player), HIT (monster hits the player), or SIGNATURE (legacy
+attack/hit voice). Empty state slots fall back to the original event sound.
+Click LOAD to cycle through previously saved sprites. To start
 a new monster from an original game sprite or an existing saved one, click its
 thumbnail in TEMPLATES: its animation frames (up to eight), behaviour, source
 flags and severity are copied into the canvas under a `*_COPY` name, while the
@@ -175,6 +188,41 @@ at a time. Older files still load: version-1 16x16 pixels expand 4x and version-
 when saved under a new name. Saved monsters use the same EGA colours as the
 original artwork and keep transparent pixels empty, so the level floor shows
 through them.
+
+The SOUND generator uses the same flat text controls. Its left side draws the
+current divisor stream as a pitch waveform; its right side lists the 18 original
+`SOUNDS.CAT` effects followed by any saved custom sounds. Clicking a row loads it
+into the draft (originals are read-only templates), and PREVIEW plays the draft
+without writing a file. A sound is authored as a note list such as
+`A4:4, -:2, C#5:8, 1804:2`: note names are equal-tempered (with `#`/`b`), `-`, `R`
+or `REST` is silence, a bare number is a raw PIT divisor, and the number after `:`
+repeats that step. The generator compiles each step into a 16-bit 8253 divisor
+(`1,193,182 / frequency` Hz) and appends the original `65535` end marker. PRIORITY
+defaults to 128 and ranges to 255; a higher-priority sound interrupts a quieter
+one, while TICKS PER DIVISOR (1..8) controls how long each divisor is held.
+
+SAVE writes a fresh version-1 file under `assets/custom/sounds/` and never
+overwrites an existing name (`NAME_2.json`, `NAME_3.json`, …). A file is small and
+human-readable:
+
+```json
+{"version":1,"title":"MY MONSTER","priority":128,"samples":1,
+ "score":"A4:2, -, C5:2","data":[2712,2712,0,2280,2280,65535]}
+```
+
+When the generator is opened from the monster designer, use TARGET to choose which
+monster slot to edit: DETECT, CHASE, HIT, or SIGNATURE. SAVE assigns the new sound
+to the selected target, and ASSIGN can attach any selected original or saved sound
+instead. The monster JSON stores the legacy `sound`/`custom_sound` fields plus
+optional per-state fields (`detect_*`, `chase_*`, `hit_*`), so assigned voices
+survive saving and reloading. If a state slot is empty, the game uses the original
+event sound for that state. DELETE removes one exact saved sound file; original
+sound rows cannot be deleted.
+
+Draw custom creatures facing right: during play the renderer mirrors the frame
+whenever the monster steps west, so left and right movement visibly turn the
+sprite. Vertical movement keeps the unmirrored frame, and editor thumbnails always
+show the artwork as drawn.
 
 Click a saved monster in TEMPLATES and then click DELETE to remove it from disk;
 the remaining saved monsters shift up and the title/editor previews refresh. The
@@ -287,25 +335,37 @@ the game plays a scripted demo; any input cancels it and returns to the title.
   original monster sprites (including their original walk frames), followed by
   saved monsters; clicking one creates an editable copy. Saves go to
   `assets/custom/monsters/NAME.json` in a version-3 format that stores every
-  frame and the playback speed (also non-overwriting); legacy version-1 and
-  version-2 files load upscaled. Saved monsters become editor brushes
-  automatically and cycle their frames during play; selecting a saved thumbnail
-  and clicking DELETE removes that file, while the original game monsters remain
-  read-only. A custom monster pairs the drawn frames with one of the eight
-  original behaviours; the editor stores the custom sprite index on the spawn
-  token so test plays and custom levels keep the artwork. Original and Watabou
-  checkboxes auto-add the monster to levels from those sources, and a 1..5
-  severity raises its damage, speed, footprint, sprite size and spawn count.
+  frame, the playback speed and the selected signature sound (also
+  non-overwriting); legacy version-1 and version-2 files load upscaled with the
+  default hit sound. Saved monsters become editor brushes automatically and
+  cycle their frames during play; right-facing artwork is mirrored when the
+  creature steps west. Selecting a saved thumbnail and clicking DELETE removes
+  that file, while the original game monsters remain read-only. A custom monster
+  pairs the drawn frames with one of the eight original behaviours and either a
+  built-in or a generated PC-speaker voice, played when it attacks or is hit; the
+  editor stores the custom sprite index on the spawn token so test plays and
+  custom levels keep the artwork. Original and Watabou checkboxes auto-add the
+  monster to levels from those sources, and a 1..5 severity raises its damage,
+  speed, footprint, sprite size and spawn count.
+- A PC-speaker sound generator with flat text controls, a pitch waveform and an
+  editable note-score language (`A4:4, -:2, C#5:8, 1804:2`). It compiles notes and
+  raw divisors into the original 16-bit PIT stream, previews drafts instantly,
+  and saves non-overwriting version-1 JSON files under `assets/custom/sounds/`.
+  Priority, tick length, preview, assign and delete are all available; original
+  effects can be used as templates but are never modified. Opening it from the
+  monster designer lets TARGET assign DETECT, CHASE, HIT, or SIGNATURE sounds;
+  empty state slots fall back to the original event sound.
 
 ## Project layout
 
 | Path | Contents |
 | --- | --- |
 | `src/level.rs` | Original JSON grid loader, Watabou scaling/rasterisation, tile predicates, goal/monster parsing, editor JSON and custom-level files |
-| `src/game.rs` | Simulation, progression, title/config screens, level-editor and monster-designer state |
-| `src/audio.rs` | `sounds.json` loader and PC-speaker mixer (`cpal`) |
+| `src/game.rs` | Simulation, progression, title/config screens, level-editor, monster-designer and sound-generator state |
+| `src/audio.rs` | `sounds.json` loader and PC-speaker mixer (`cpal`), including generated sound ids |
+| `src/custom_sound.rs` | Note-score compiler and non-overwriting custom sound JSON files |
 | `src/custom_monster.rs` | Custom monster frames, EGA palette, version-3 JSON with legacy loading and non-overwriting saves |
-| `src/render.rs` | Virtual-resolution quad builder, screen drawing, editor panel and monster designer |
+| `src/render.rs` | Virtual-resolution quad builder, screen drawing, editor panel, monster designer and sound generator |
 | `src/art.rs` | Procedural EGA tiles, sprites and font atlas |
 | `src/player_art.rs` | Original player sprite frames lifted from `CATACOMB.EXE` |
 | `src/shot_art.rs` | Original small/big fireball frames from `CATACOMB.EXE` |
@@ -319,6 +379,7 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 | `assets/audio/` | `sounds.json` with the 18 decoded PC-speaker effects |
 | `assets/watabou/` | 500+ unique `dungeon_<seed>.json` files plus a geometry-hash manifest |
 | `assets/custom/` | Runtime home for editor saves (created on first save) |
+| `assets/custom/sounds/` | Runtime home for generated PC-speaker sound JSON files |
 | `assets/custom/monsters/` | Runtime home for saved 64x64 animated designer monsters (created on first save) |
 | `build.rs` | Embeds both JSON asset sets into the binary at compile time |
 | `tools/` | Python analysis helpers for the original level data |

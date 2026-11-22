@@ -3,6 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::art::*;
+use crate::audio::{PIT_CLOCK, Sfx};
 use crate::custom_monster::{
     BUILTIN_COUNT as BUILTIN_MONSTER_COUNT, CustomMonster, GRID as MONSTER_GRID,
     MAX_FRAMES as DESIGNER_MAX_FRAMES, MIN_SEVERITY, PALETTE as MONSTER_PALETTE,
@@ -19,9 +20,12 @@ use crate::game::{
     DESIGNER_SPEED_Y, DESIGNER_TEMPLATE_CELL, DESIGNER_TEMPLATE_COLS, DESIGNER_TEMPLATE_ROWS,
     DESIGNER_TEMPLATE_X, DesignerAction, DesignerOption, EDITOR_BOTTOM, EDITOR_BUTTON_Y,
     EDITOR_PALETTE_CELL, EDITOR_PANEL_W, EDITOR_PANEL_X, EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP,
-    EditorBrush, EditorRow, EditorSource, EffectKind, Game, Mode, PaintTheme, TILE_PX, TitleRow,
-    VIRTUAL_H, VIRTUAL_W, designer_action_rect, designer_template_cell, editor_brush_at,
-    editor_palette_cell, monster_behavior_name, monster_footprint,
+    EditorBrush, EditorRow, EditorSource, EffectKind, Game, Mode, PaintTheme, SOUND_FIELD_X,
+    SOUND_LIST_ROW_H, SOUND_LIST_X, SOUND_LIST_Y, SOUND_MARGIN, SOUND_NAME_Y, SOUND_PRIORITY_Y,
+    SOUND_SAMPLES_Y, SOUND_SCORE_Y, SOUND_WAVE_H, SOUND_WAVE_W, SOUND_WAVE_X, SOUND_WAVE_Y,
+    SoundAction, SoundField, TILE_PX, TitleRow, VIRTUAL_H, VIRTUAL_W, designer_action_rect,
+    designer_template_cell, editor_brush_at, editor_palette_cell, monster_behavior_name,
+    monster_footprint, sound_control_rect, sound_list_offset,
 };
 use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
 
@@ -201,6 +205,10 @@ pub fn build(game: &Game, b: &mut Batch) {
         }
         Mode::MonsterDesigner => {
             draw_designer(game, b);
+            return;
+        }
+        Mode::SoundDesigner => {
+            draw_sound_designer(game, b);
             return;
         }
         _ => draw_world(game, b),
@@ -527,6 +535,7 @@ fn draw_world(game: &Game, b: &mut Batch) {
                         m.y * TILE_PX - size * 0.5 + oy,
                         size,
                         color,
+                        m.dir == 3,
                     );
                 } else {
                     // The padded 40x40 cell is drawn at 2x (80 virtual pixels)
@@ -980,7 +989,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
 
     let rows = game.title_rows();
     for (i, &row) in rows.iter().enumerate() {
-        let y = py + 68.0 + i as f32 * 18.0;
+        let y = py + 68.0 + i as f32 * 16.0;
         let focused = i == game.title_focus;
 
         if focused {
@@ -1001,6 +1010,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
             TitleRow::Config => "CONFIG",
             TitleRow::Editor => "EDITOR",
             TitleRow::Monster => "MONSTER",
+            TitleRow::Sound => "SOUND",
             TitleRow::Start => "START",
         };
         let label_color = if focused { WHITE_F } else { LGRAY_F };
@@ -1018,6 +1028,7 @@ fn draw_title(game: &Game, b: &mut Batch) {
             TitleRow::Config => "PAINT / LEVEL ART".to_string(),
             TitleRow::Editor => "DRAW / PLACE MONSTERS".to_string(),
             TitleRow::Monster => "DESIGN CUSTOM SPRITES".to_string(),
+            TitleRow::Sound => "BUILD PC SPEAKER VOICES".to_string(),
             TitleRow::Start => "PRESS FIRE / ENTER".to_string(),
         };
         let value_color = if focused {
@@ -1285,6 +1296,7 @@ fn draw_editor(game: &Game, b: &mut Batch) {
                 cy - size * 0.5,
                 size,
                 WHITE_F,
+                false,
             );
         } else {
             b.monster_cell_scaled(
@@ -1585,7 +1597,7 @@ fn draw_editor_brush_icon(
     if let Some(kind) = brush.monster_kind() {
         if let EditorBrush::Custom { index, .. } = brush {
             if let Some(monster) = custom.get(index as usize) {
-                draw_custom_sprite(b, monster, 0, x, y, size, WHITE_F);
+                draw_custom_sprite(b, monster, 0, x, y, size, WHITE_F, false);
                 return;
             }
         }
@@ -1621,7 +1633,9 @@ fn ega_tint(rgba: [u8; 4], tint: [f32; 4]) -> [f32; 4] {
 
 /// Draw one frame of a player-designed sprite scaled into a square of `size`.
 /// Transparent cells are skipped, and horizontal runs share a quad so the
-/// larger 64x64 grids stay cheap even with many monsters on screen.
+/// larger 64x64 grids stay cheap even with many monsters on screen. Custom art
+/// is drawn facing right; `flip_x` mirrors it so west-moving monsters face
+/// left.
 fn draw_custom_sprite(
     b: &mut Batch,
     monster: &CustomMonster,
@@ -1630,6 +1644,7 @@ fn draw_custom_sprite(
     y: f32,
     size: f32,
     tint: [f32; 4],
+    flip_x: bool,
 ) {
     let px = size / MONSTER_GRID as f32;
     let pixels = monster.frame_data(frame);
@@ -1638,7 +1653,8 @@ fn draw_custom_sprite(
         let mut run_color = MONSTER_TRANSPARENT;
         for gx in 0..=MONSTER_GRID {
             let color = if gx < MONSTER_GRID {
-                pixels[gy * MONSTER_GRID + gx]
+                let source_x = if flip_x { MONSTER_GRID - 1 - gx } else { gx };
+                pixels[gy * MONSTER_GRID + source_x]
             } else {
                 MONSTER_TRANSPARENT
             };
@@ -1675,6 +1691,10 @@ fn designer_title_center_x() -> f32 {
 /// The palette heading belongs over the swatch grid, not over the whole panel;
 /// centring it on the panel would draw it on top of the preview heading.
 const DESIGNER_PREVIEW_LABEL_X: f32 = 480.0;
+const DESIGNER_PREVIEW_X: f32 = 532.0;
+const DESIGNER_PREVIEW_Y: f32 = 104.0;
+const DESIGNER_PREVIEW_SIZE: f32 = 72.0;
+const DESIGNER_TEMPLATE_LABEL_Y: f32 = 210.0;
 
 fn designer_palette_center_x() -> f32 {
     let grid_width = DESIGNER_PALETTE_COLS as f32 * DESIGNER_PALETTE_CELL
@@ -1708,81 +1728,40 @@ fn draw_option_checkbox(b: &mut Batch, x: f32, y: f32, checked: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DesignerButtonStyle {
-    Field,
-    Normal,
-    Primary,
-    Danger,
-}
-
-impl DesignerButtonStyle {
-    fn colors(self) -> ([f32; 4], [f32; 4], [f32; 4]) {
-        match self {
-            Self::Field => ([0.10, 0.13, 0.18, 0.98], [0.40, 0.45, 0.55, 1.0], YELLOW_F),
-            Self::Normal => ([0.14, 0.18, 0.24, 0.98], [0.30, 0.55, 0.62, 1.0], WHITE_F),
-            Self::Primary => ([0.10, 0.27, 0.23, 0.98], [0.30, 0.70, 0.58, 1.0], WHITE_F),
-            Self::Danger => (
-                [0.28, 0.12, 0.14, 0.98],
-                [0.70, 0.30, 0.32, 1.0],
-                [1.0, 0.50, 0.50, 1.0],
-            ),
-        }
-    }
-}
-
-/// A compact button with its text centered inside. The renderer and hit tests
-/// use the same rectangle from `designer_action_rect`, so there is no separate
-/// caption above or beside the control.
-fn designer_button(
+/// Flat terminal-style control. The hit rectangles in `game.rs` are the only
+/// geometry; this draws just text and a thin rule, with no raised face or frame.
+fn flat_control(
     b: &mut Batch,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     text: &str,
-    style: DesignerButtonStyle,
     hovered: bool,
     active: bool,
     enabled: bool,
+    danger: bool,
+    centered: bool,
 ) {
-    let (mut face, mut edge, mut text_color) = style.colors();
-    if !enabled {
-        face = [0.10, 0.11, 0.14, 0.95];
-        edge = [0.24, 0.26, 0.30, 1.0];
-        text_color = [0.46, 0.44, 0.44, 1.0];
+    let color = if !enabled {
+        [0.42, 0.44, 0.48, 1.0]
     } else if hovered {
-        face = [
-            (face[0] + 0.08).min(1.0),
-            (face[1] + 0.08).min(1.0),
-            (face[2] + 0.08).min(1.0),
-            face[3],
-        ];
-        edge = YELLOW_F;
+        YELLOW_F
+    } else if danger {
+        RED_F
+    } else {
+        WHITE_F
+    };
+    let ty = y + ((h - 8.0) * 0.5).max(0.0);
+    if centered {
+        b.text_center(x + w * 0.5, ty, 0.85, text, color);
+    } else {
+        b.text(x + 2.0, ty, 0.85, text, color);
     }
-    b.cell(x + 2.0, y + 2.0, w, h, CELL_WHITE, [0.01, 0.02, 0.04, 0.9]);
-    b.cell(x, y, w, h, CELL_WHITE, edge);
-    b.cell(x + 2.0, y + 2.0, w - 4.0, h - 4.0, CELL_WHITE, face);
-    b.cell(
-        x + 2.0,
-        y + 2.0,
-        w - 4.0,
-        1.5,
-        CELL_WHITE,
-        [0.62, 0.68, 0.76, 0.75],
-    );
-    b.cell(
-        x + 2.0,
-        y + h - 3.5,
-        w - 4.0,
-        1.5,
-        CELL_WHITE,
-        [0.03, 0.04, 0.07, 0.9],
-    );
-    if active && enabled {
-        b.cell(x + 4.0, y + 4.0, 2.0, h - 8.0, CELL_WHITE, YELLOW_F);
+    if enabled && (hovered || active) {
+        let rule_w = if active && !centered { w.min(14.0) } else { w };
+        b.cell(x, y + h - 2.0, rule_w, 1.0, CELL_WHITE, color);
     }
-    b.text_center(x + w * 0.5, y + (h - 8.0) * 0.5, 0.9, text, text_color);
 }
 
 fn draw_designer(game: &Game, b: &mut Batch) {
@@ -1831,6 +1810,7 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         DESIGNER_CANVAS_Y,
         canvas_size,
         WHITE_F,
+        false,
     );
     for step in (0..=MONSTER_GRID).step_by(8) {
         let p = step as f32 * DESIGNER_PIXEL;
@@ -1924,30 +1904,33 @@ fn draw_designer(game: &Game, b: &mut Batch) {
             DESIGNER_FRAME_Y,
             DESIGNER_FRAME_CELL,
             WHITE_F,
+            false,
         );
     }
-    designer_button(
+    flat_control(
         b,
         DESIGNER_FRAME_ADD_X,
         DESIGNER_FRAME_Y,
         DESIGNER_FRAME_BUTTON_W,
         DESIGNER_FRAME_CELL,
         "+",
-        DesignerButtonStyle::Normal,
         game.designer.button_hover == Some(DesignerAction::FrameAdd),
         false,
         true,
+        false,
+        true,
     );
-    designer_button(
+    flat_control(
         b,
         DESIGNER_FRAME_DEL_X,
         DESIGNER_FRAME_Y,
         DESIGNER_FRAME_BUTTON_W,
         DESIGNER_FRAME_CELL,
         "x",
-        DesignerButtonStyle::Danger,
         game.designer.button_hover == Some(DesignerAction::FrameDel),
         false,
+        true,
+        true,
         true,
     );
 
@@ -1964,15 +1947,16 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     draw_option_checkbox(b, watabou_x, oy, game.designer.monster.watabou);
     b.text(watabou_x + 18.0, oy + 2.0, 0.8, "WATABOU", YELLOW_F);
     b.text(DESIGNER_SEVERITY_X, oy + 2.0, 0.8, "SEVERITY", YELLOW_F);
-    designer_button(
+    flat_control(
         b,
         DESIGNER_SEVERITY_LESS_X,
         oy,
         DESIGNER_SMALL_BUTTON,
         DESIGNER_SMALL_BUTTON,
         "<",
-        DesignerButtonStyle::Normal,
         game.designer.option_hover == Some(DesignerOption::SeverityLess),
+        false,
+        true,
         false,
         true,
     );
@@ -1983,15 +1967,16 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         &game.designer.monster.severity.to_string(),
         WHITE_F,
     );
-    designer_button(
+    flat_control(
         b,
         DESIGNER_SEVERITY_MORE_X,
         oy,
         DESIGNER_SMALL_BUTTON,
         DESIGNER_SMALL_BUTTON,
         ">",
-        DesignerButtonStyle::Normal,
         game.designer.option_hover == Some(DesignerOption::SeverityMore),
+        false,
+        true,
         false,
         true,
     );
@@ -2007,20 +1992,21 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         game.designer.monster.name.clone()
     };
     let (nx, ny, nw, nh) = designer_action_rect(DesignerAction::Name);
-    designer_button(
+    flat_control(
         b,
         nx,
         ny,
         nw,
         nh,
         &name,
-        DesignerButtonStyle::Field,
         game.designer.button_hover == Some(DesignerAction::Name),
         game.designer.name_focus,
         true,
+        false,
+        false,
     );
     let (bx, by, bw, bh) = designer_action_rect(DesignerAction::Base);
-    designer_button(
+    flat_control(
         b,
         bx,
         by,
@@ -2030,37 +2016,69 @@ fn draw_designer(game: &Game, b: &mut Batch) {
             "< {} >",
             monster_behavior_name(game.designer.monster.base_kind)
         ),
-        DesignerButtonStyle::Normal,
         game.designer.button_hover == Some(DesignerAction::Base),
         false,
         true,
+        false,
+        false,
     );
     let (dx, dy, dw, dh) = designer_action_rect(DesignerAction::Delete);
     let delete_enabled = game.designer.selected_path.is_some()
         && game.designer.template_index >= BUILTIN_MONSTER_COUNT;
-    designer_button(
+    flat_control(
         b,
         dx,
         dy,
         dw,
         dh,
         "DELETE",
-        DesignerButtonStyle::Danger,
         game.designer.button_hover == Some(DesignerAction::Delete),
         delete_enabled,
         delete_enabled,
+        true,
+        false,
+    );
+    let (sx, sy, sw, sh) = designer_action_rect(DesignerAction::Sound);
+    let m = &game.designer.monster;
+    let sound_label = if m.detect_custom_sound.is_some()
+        || m.detect_sound.is_some()
+        || m.chase_custom_sound.is_some()
+        || m.chase_sound.is_some()
+        || m.hit_custom_sound.is_some()
+        || m.hit_sound.is_some()
+    {
+        "< SOUND STATES >".to_string()
+    } else {
+        match m.custom_sound.as_deref() {
+            Some(id) => format!("< SOUND {id} >"),
+            None => format!("< SOUND {} >", Sfx::from_index(m.sound).name()),
+        }
+    };
+    flat_control(
+        b,
+        sx,
+        sy,
+        sw,
+        sh,
+        &sound_label,
+        game.designer.button_hover == Some(DesignerAction::Sound),
+        false,
+        true,
+        false,
+        false,
     );
 
     b.text(DESIGNER_SPEED_X, DESIGNER_SPEED_Y, 0.8, "SPEED", YELLOW_F);
-    designer_button(
+    flat_control(
         b,
         DESIGNER_SPEED_LESS_X,
         DESIGNER_SPEED_LESS_Y,
         DESIGNER_SMALL_BUTTON,
         DESIGNER_SMALL_BUTTON,
         "<",
-        DesignerButtonStyle::Normal,
         game.designer.option_hover == Some(DesignerOption::SpeedLess),
+        false,
+        true,
         false,
         true,
     );
@@ -2071,15 +2089,16 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         &game.designer.monster.frame_speed.to_string(),
         WHITE_F,
     );
-    designer_button(
+    flat_control(
         b,
         DESIGNER_SPEED_MORE_X,
         DESIGNER_SPEED_LESS_Y,
         DESIGNER_SMALL_BUTTON,
         DESIGNER_SMALL_BUTTON,
         ">",
-        DesignerButtonStyle::Normal,
         game.designer.option_hover == Some(DesignerOption::SpeedMore),
+        false,
+        true,
         false,
         true,
     );
@@ -2134,7 +2153,13 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         }
     }
 
-    b.text(DESIGNER_PREVIEW_LABEL_X, 96.0, 0.9, "PREVIEW", YELLOW_F);
+    b.text_center(
+        DESIGNER_PREVIEW_X + DESIGNER_PREVIEW_SIZE * 0.5,
+        DESIGNER_PREVIEW_Y - 10.0,
+        0.9,
+        "PREVIEW",
+        YELLOW_F,
+    );
     let preview_frame = game
         .designer
         .monster
@@ -2143,12 +2168,19 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         b,
         &game.designer.monster,
         preview_frame,
-        532.0,
-        104.0,
-        72.0,
+        DESIGNER_PREVIEW_X,
+        DESIGNER_PREVIEW_Y,
+        DESIGNER_PREVIEW_SIZE,
         WHITE_F,
+        false,
     );
-    panel_border(b, 532.0, 104.0, 72.0, 72.0);
+    panel_border(
+        b,
+        DESIGNER_PREVIEW_X,
+        DESIGNER_PREVIEW_Y,
+        DESIGNER_PREVIEW_SIZE,
+        DESIGNER_PREVIEW_SIZE,
+    );
     b.text(
         DESIGNER_SPEED_X,
         156.0,
@@ -2180,7 +2212,7 @@ fn draw_designer(game: &Game, b: &mut Batch) {
 
     b.text(
         DESIGNER_TEMPLATE_X,
-        210.0,
+        DESIGNER_TEMPLATE_LABEL_Y,
         0.75,
         "TEMPLATES: GAME + SAVED",
         YELLOW_F,
@@ -2217,7 +2249,16 @@ fn draw_designer(game: &Game, b: &mut Batch) {
             CELL_BLACK,
             [0.08, 0.09, 0.12, 1.0],
         );
-        draw_custom_sprite(b, monster, 0, tx, ty, DESIGNER_TEMPLATE_CELL, WHITE_F);
+        draw_custom_sprite(
+            b,
+            monster,
+            0,
+            tx,
+            ty,
+            DESIGNER_TEMPLATE_CELL,
+            WHITE_F,
+            false,
+        );
     }
 
     let message = if game.designer.message.is_empty() {
@@ -2227,25 +2268,26 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     };
     b.text(x + 8.0, 262.0, 0.85, &message, CYAN_F);
 
-    const COMMANDS: [(DesignerAction, &str, DesignerButtonStyle); 5] = [
-        (DesignerAction::Save, "SAVE", DesignerButtonStyle::Primary),
-        (DesignerAction::Clear, "CLEAR", DesignerButtonStyle::Danger),
-        (DesignerAction::Load, "LOAD", DesignerButtonStyle::Primary),
-        (DesignerAction::Image, "IMAGE", DesignerButtonStyle::Primary),
-        (DesignerAction::Back, "BACK", DesignerButtonStyle::Normal),
+    const COMMANDS: [(DesignerAction, &str, bool); 5] = [
+        (DesignerAction::Save, "SAVE", false),
+        (DesignerAction::Clear, "CLEAR", true),
+        (DesignerAction::Load, "LOAD", false),
+        (DesignerAction::Image, "IMAGE", false),
+        (DesignerAction::Back, "BACK", false),
     ];
-    for (action, text, style) in COMMANDS {
+    for (action, text, danger) in COMMANDS {
         let (bx, by, bw, bh) = designer_action_rect(action);
-        designer_button(
+        flat_control(
             b,
             bx,
             by,
             bw,
             bh,
             text,
-            style,
             game.designer.button_hover == Some(action),
             false,
+            true,
+            danger,
             true,
         );
     }
@@ -2265,10 +2307,336 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     );
 }
 
+fn fit_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    s.push('~');
+    s
+}
+
+fn wave_color(divisor: u16) -> [f32; 4] {
+    if divisor == 0 {
+        return [0.28, 0.31, 0.36, 1.0];
+    }
+    let hz = PIT_CLOCK / divisor as f32;
+    if hz < 180.0 {
+        RED_F
+    } else if hz < 700.0 {
+        YELLOW_F
+    } else {
+        CYAN_F
+    }
+}
+
+fn draw_sound_wave(b: &mut Batch, sound: &crate::custom_sound::CustomSoundFile) {
+    let mid = SOUND_WAVE_Y + SOUND_WAVE_H * 0.5;
+    b.cell(
+        SOUND_WAVE_X,
+        mid,
+        SOUND_WAVE_W,
+        1.0,
+        CELL_WHITE,
+        [0.30, 0.36, 0.44, 1.0],
+    );
+    for x in (0..=SOUND_WAVE_W as u32).step_by(32) {
+        b.cell(
+            SOUND_WAVE_X + x as f32,
+            SOUND_WAVE_Y,
+            1.0,
+            SOUND_WAVE_H,
+            CELL_WHITE,
+            [0.16, 0.20, 0.26, 1.0],
+        );
+    }
+    let steps = sound
+        .data
+        .iter()
+        .take_while(|&&value| value != u16::MAX)
+        .count();
+    if steps == 0 {
+        b.text(SOUND_WAVE_X + 8.0, mid - 12.0, 1.0, "EMPTY SCORE", RED_F);
+        return;
+    }
+    for column in 0..SOUND_WAVE_W as usize {
+        let index = column * steps / SOUND_WAVE_W as usize;
+        let divisor = sound.data.get(index).copied().unwrap_or(0);
+        let height = if divisor == 0 {
+            2.0
+        } else {
+            let hz = PIT_CLOCK / divisor as f32;
+            let norm =
+                ((hz.ln() - 20.0f32.ln()) / (4_000.0f32.ln() - 20.0f32.ln())).clamp(0.0, 1.0);
+            3.0 + norm * (SOUND_WAVE_H - 8.0)
+        };
+        b.cell(
+            SOUND_WAVE_X + column as f32,
+            mid - height * 0.5,
+            1.0,
+            height,
+            CELL_WHITE,
+            wave_color(divisor),
+        );
+    }
+}
+
+fn draw_sound_designer(game: &Game, b: &mut Batch) {
+    b.cell(
+        0.0,
+        0.0,
+        VIRTUAL_W,
+        VIRTUAL_H,
+        CELL_BLACK,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    b.text_center_shadow(
+        VIRTUAL_W * 0.5,
+        8.0,
+        2.0,
+        "PC SPEAKER SOUND GENERATOR",
+        [1.0, 0.9, 0.4, 1.0],
+    );
+
+    let draft = &game.sound_designer.draft;
+    b.text(SOUND_WAVE_X, 30.0, 0.8, "DIVISOR WAVE", YELLOW_F);
+    draw_sound_wave(b, draft);
+    b.text(
+        SOUND_WAVE_X,
+        SOUND_WAVE_Y + SOUND_WAVE_H + 4.0,
+        0.7,
+        &format!(
+            "{} STEPS  PRIORITY {}  TICK {}",
+            draft
+                .data
+                .iter()
+                .take_while(|&&value| value != u16::MAX)
+                .count(),
+            draft.priority,
+            draft.samples
+        ),
+        LGRAY_F,
+    );
+
+    let hover = game.sound_designer.hover;
+    b.text(SOUND_FIELD_X, SOUND_NAME_Y - 8.0, 0.75, "NAME", YELLOW_F);
+    flat_control(
+        b,
+        SOUND_FIELD_X,
+        SOUND_NAME_Y,
+        sound_control_rect(SoundAction::Name).2,
+        sound_control_rect(SoundAction::Name).3,
+        if draft.title.is_empty() {
+            "<NAME>"
+        } else {
+            &draft.title
+        },
+        hover == Some(SoundAction::Name),
+        game.sound_designer.field == SoundField::Name,
+        true,
+        false,
+        false,
+    );
+
+    b.text(
+        SOUND_FIELD_X,
+        SOUND_SCORE_Y - 8.0,
+        0.75,
+        "NOTE SCORE  A4:4, -:2, C#5:8, 1804:2",
+        YELLOW_F,
+    );
+    flat_control(
+        b,
+        SOUND_FIELD_X,
+        SOUND_SCORE_Y,
+        sound_control_rect(SoundAction::Score).2,
+        sound_control_rect(SoundAction::Score).3,
+        &fit_text(&draft.score, 48),
+        hover == Some(SoundAction::Score),
+        game.sound_designer.field == SoundField::Score,
+        true,
+        false,
+        false,
+    );
+
+    b.text(
+        SOUND_FIELD_X,
+        SOUND_PRIORITY_Y - 8.0,
+        0.75,
+        "PRIORITY (HIGH INTERRUPTS LOW)",
+        YELLOW_F,
+    );
+    for (action, text) in [
+        (SoundAction::PriorityLess, "<"),
+        (SoundAction::PriorityMore, ">"),
+    ] {
+        let (x, y, w, h) = sound_control_rect(action);
+        flat_control(
+            b,
+            x,
+            y,
+            w,
+            h,
+            text,
+            hover == Some(action),
+            false,
+            true,
+            false,
+            true,
+        );
+    }
+    b.text(
+        SOUND_FIELD_X + 132.0,
+        SOUND_PRIORITY_Y + 2.0,
+        0.9,
+        &draft.priority.to_string(),
+        if game.sound_designer.field == SoundField::Priority {
+            YELLOW_F
+        } else {
+            WHITE_F
+        },
+    );
+
+    b.text(
+        SOUND_FIELD_X,
+        SOUND_SAMPLES_Y - 8.0,
+        0.75,
+        "TICKS PER DIVISOR",
+        YELLOW_F,
+    );
+    for (action, text) in [
+        (SoundAction::SamplesLess, "<"),
+        (SoundAction::SamplesMore, ">"),
+    ] {
+        let (x, y, w, h) = sound_control_rect(action);
+        flat_control(
+            b,
+            x,
+            y,
+            w,
+            h,
+            text,
+            hover == Some(action),
+            false,
+            true,
+            false,
+            true,
+        );
+    }
+    b.text(
+        SOUND_FIELD_X + 132.0,
+        SOUND_SAMPLES_Y + 2.0,
+        0.9,
+        &draft.samples.to_string(),
+        if game.sound_designer.field == SoundField::Samples {
+            YELLOW_F
+        } else {
+            WHITE_F
+        },
+    );
+
+    let count = game.sound_entry_count();
+    let offset = sound_list_offset(game.sound_designer.selection, count);
+    b.text(
+        SOUND_LIST_X,
+        30.0,
+        0.8,
+        &format!("SOUNDS  {}/{}", offset + 1, count),
+        YELLOW_F,
+    );
+    for row in 0..crate::game::SOUND_LIST_ROWS {
+        let index = offset + row;
+        if index >= count {
+            break;
+        }
+        let y = SOUND_LIST_Y + row as f32 * SOUND_LIST_ROW_H;
+        let selected = index == game.sound_designer.selection;
+        let hovered = game.sound_designer.hover_row == Some(index);
+        let color = if selected {
+            YELLOW_F
+        } else if hovered {
+            CYAN_F
+        } else {
+            LGRAY_F
+        };
+        let label = fit_text(&game.sound_entry_label(index), 29);
+        b.text(
+            SOUND_LIST_X,
+            y,
+            0.8,
+            &format!("{} {}", if selected { ">" } else { " " }, label),
+            color,
+        );
+        if selected || hovered {
+            b.cell(
+                SOUND_LIST_X,
+                y + SOUND_LIST_ROW_H - 3.0,
+                VIRTUAL_W - SOUND_MARGIN - SOUND_LIST_X,
+                1.0,
+                CELL_WHITE,
+                color,
+            );
+        }
+    }
+
+    let message = if game.sound_designer.message.is_empty() {
+        "TYPE A SCORE, PREVIEW, SAVE, THEN ASSIGN IT TO A MONSTER"
+    } else {
+        &game.sound_designer.message
+    };
+    b.text(SOUND_FIELD_X, 300.0, 0.85, &fit_text(message, 76), CYAN_F);
+
+    let target_text = format!("TARGET {}", game.sound_designer.target.name());
+    let actions: [(SoundAction, String, bool, bool); 6] = [
+        (SoundAction::Target, target_text, false, true),
+        (SoundAction::Preview, "PREVIEW".to_string(), false, true),
+        (SoundAction::Save, "SAVE".to_string(), false, true),
+        (
+            SoundAction::Assign,
+            "ASSIGN".to_string(),
+            false,
+            game.sound_designer.return_to_designer,
+        ),
+        (
+            SoundAction::Delete,
+            "DELETE".to_string(),
+            true,
+            game.sound_designer.selection >= crate::audio::SOUND_COUNT,
+        ),
+        (SoundAction::Back, "BACK".to_string(), false, true),
+    ];
+    for (action, text, danger, enabled) in actions {
+        let (x, y, w, h) = sound_control_rect(action);
+        flat_control(
+            b,
+            x,
+            y,
+            w,
+            h,
+            &text,
+            hover == Some(action),
+            action == SoundAction::Target,
+            enabled,
+            danger,
+            true,
+        );
+    }
+    b.text(
+        SOUND_MARGIN,
+        VIRTUAL_H - 16.0,
+        0.7,
+        "TYPE NOTE NAMES OR RAW DIVISORS   LEFT/RIGHT ADJUST   ENTER SAVES   ESC BACK",
+        [0.58, 0.63, 0.7, 1.0],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{DESIGNER_OPTION_H, DESIGNER_TEMPLATE_GAP, DESIGNER_TEMPLATE_Y};
+    use crate::game::{
+        DESIGNER_OPTION_H, DESIGNER_TEMPLATE_GAP, DESIGNER_TEMPLATE_Y, SOUND_ACTION_H,
+    };
 
     #[test]
     fn editor_builds_a_canvas_and_toolbar() {
@@ -2313,7 +2681,7 @@ mod tests {
         assert_eq!(action_y, crate::game::DESIGNER_ACTION_ROW_Y);
         assert!(
             grid_bottom < action_y,
-            "templates overlap the compact button row"
+            "templates overlap the compact control row"
         );
 
         let (base_x, base_y, base_w, _) = designer_action_rect(DesignerAction::Base);
@@ -2321,9 +2689,10 @@ mod tests {
         assert_eq!(base_y, delete_y);
         assert!(base_x + base_w < delete_x, "behavior and DELETE overlap");
 
-        const ACTIONS: [DesignerAction; 8] = [
+        const ACTIONS: [DesignerAction; 9] = [
             DesignerAction::Name,
             DesignerAction::Base,
+            DesignerAction::Sound,
             DesignerAction::Delete,
             DesignerAction::Save,
             DesignerAction::Clear,
@@ -2389,5 +2758,141 @@ mod tests {
             palette_right < DESIGNER_PREVIEW_LABEL_X,
             "palette heading would overlap preview: {palette_right}"
         );
+    }
+
+    #[test]
+    fn designer_headings_have_a_small_gap_above_their_content() {
+        let preview_label_bottom = DESIGNER_PREVIEW_Y - 10.0 + 8.0 * 0.9;
+        assert!(preview_label_bottom < DESIGNER_PREVIEW_Y);
+        assert_eq!(
+            DESIGNER_PREVIEW_X + DESIGNER_PREVIEW_SIZE * 0.5,
+            568.0,
+            "preview heading should be centred over its box"
+        );
+
+        let template_label_bottom = DESIGNER_TEMPLATE_LABEL_Y + 8.0 * 0.75;
+        assert!(
+            template_label_bottom + 2.0 <= DESIGNER_TEMPLATE_Y - 2.0,
+            "template heading should clear the selected-cell border"
+        );
+    }
+
+    #[test]
+    fn sound_rows_keep_values_below_labels_without_overlap() {
+        let label_h = 8.0 * 0.75;
+        let value_h = 8.0 * 0.85;
+        let value_y = |row: f32| row + (SOUND_ACTION_H - 8.0) * 0.5;
+        for (row, next) in [
+            (SOUND_NAME_Y, SOUND_SCORE_Y),
+            (SOUND_SCORE_Y, SOUND_PRIORITY_Y),
+            (SOUND_PRIORITY_Y, SOUND_SAMPLES_Y),
+        ] {
+            let label_bottom = row - 8.0 + label_h;
+            let value_top = value_y(row);
+            assert!(label_bottom < value_top, "{row} value crowds its label");
+            assert!(
+                value_top + value_h <= next - 8.0,
+                "{row} value overlaps the next label"
+            );
+        }
+    }
+
+    #[test]
+    fn sound_generator_builds_a_wave_list_and_controls() {
+        let mut game = Game::new();
+        game.open_sound_designer(false);
+        let mut batch = Batch::default();
+        build(&game, &mut batch);
+        assert!(!batch.atlas.is_empty(), "generator drew no waveform");
+        assert!(!batch.font.is_empty(), "generator drew no labels");
+    }
+
+    #[test]
+    fn sound_controls_follow_the_shared_hit_regions() {
+        let actions = [
+            SoundAction::Name,
+            SoundAction::Score,
+            SoundAction::PriorityLess,
+            SoundAction::PriorityMore,
+            SoundAction::SamplesLess,
+            SoundAction::SamplesMore,
+            SoundAction::Target,
+            SoundAction::Preview,
+            SoundAction::Save,
+            SoundAction::Assign,
+            SoundAction::Delete,
+            SoundAction::Back,
+        ];
+        for action in actions {
+            let (x, y, w, h) = sound_control_rect(action);
+            assert!(x >= 0.0 && y >= 0.0, "{action:?} starts off screen");
+            assert!(
+                x + w <= VIRTUAL_W && y + h <= VIRTUAL_H,
+                "{action:?} runs off screen"
+            );
+            assert_eq!(
+                crate::game::sound_control_at(x + w * 0.5, y + h * 0.5),
+                Some(action),
+                "{action:?} renders outside its hit region"
+            );
+        }
+
+        let field_right = SOUND_FIELD_X + sound_control_rect(SoundAction::Name).2;
+        assert!(
+            SOUND_LIST_X >= field_right,
+            "sound list overlaps the editable fields"
+        );
+        let list_bottom = SOUND_LIST_Y + crate::game::SOUND_LIST_ROWS as f32 * SOUND_LIST_ROW_H;
+        assert!(
+            list_bottom < crate::game::SOUND_ACTION_Y,
+            "sound list overlaps the action row"
+        );
+    }
+
+    #[test]
+    fn custom_sprite_mirrors_for_westward_motion() {
+        let mut monster = CustomMonster::blank("SIDE");
+        // Asymmetric edge pixels make the horizontal flip observable.
+        monster.set(0, 10, 14);
+        monster.set(MONSTER_GRID - 1, 10, 4);
+
+        let mut right = Batch::default();
+        draw_custom_sprite(
+            &mut right,
+            &monster,
+            0,
+            0.0,
+            0.0,
+            MONSTER_GRID as f32,
+            WHITE_F,
+            false,
+        );
+        let mut left = Batch::default();
+        draw_custom_sprite(
+            &mut left,
+            &monster,
+            0,
+            0.0,
+            0.0,
+            MONSTER_GRID as f32,
+            WHITE_F,
+            true,
+        );
+
+        fn color_at(batch: &Batch, x: f32, y: f32) -> [f32; 4] {
+            batch
+                .atlas
+                .iter()
+                .find(|v| v.pos[0] == x && v.pos[1] == y)
+                .expect("no quad at the requested pixel")
+                .color
+        }
+
+        let yellow = ega_tint(MONSTER_PALETTE[14].1, WHITE_F);
+        let red = ega_tint(MONSTER_PALETTE[4].1, WHITE_F);
+        assert_eq!(color_at(&right, 0.0, 10.0), yellow);
+        assert_eq!(color_at(&right, 63.0, 10.0), red);
+        assert_eq!(color_at(&left, 0.0, 10.0), red);
+        assert_eq!(color_at(&left, 63.0, 10.0), yellow);
     }
 }

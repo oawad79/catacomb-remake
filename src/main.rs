@@ -7,6 +7,7 @@
 mod art;
 mod audio;
 mod custom_monster;
+mod custom_sound;
 mod game;
 mod gfx;
 mod level;
@@ -233,9 +234,12 @@ impl State {
             return;
         }
 
-        // The designer owns typing and its own arrow/Enter shortcuts. Keep it
-        // out of the gameplay key map so letters such as N do not fire items.
-        if self.game.mode == game::Mode::MonsterDesigner {
+        // Both designers own typing and their own arrow/Enter shortcuts. Keep
+        // them out of the gameplay key map so letters such as N do not fire items.
+        if matches!(
+            self.game.mode,
+            game::Mode::MonsterDesigner | game::Mode::SoundDesigner
+        ) {
             if pressed && !event.repeat {
                 if let Key::Character(c) = &event.logical_key {
                     self.edges.typed = c.chars().next();
@@ -482,8 +486,11 @@ impl State {
 
         self.game.update(dt, &input);
         if let Some(audio) = &self.audio {
-            for &sfx in &self.game.sounds {
-                audio.play(sfx);
+            if std::mem::take(&mut self.game.custom_sounds_dirty) {
+                audio.reload_custom();
+            }
+            for sound in std::mem::take(&mut self.game.sounds) {
+                audio.play(sound);
             }
         }
         self.game.update_camera(dt);

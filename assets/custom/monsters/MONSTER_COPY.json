@@ -1,5 +1,10 @@
 {
   "base_kind": 0,
+  "chase_custom_sound": null,
+  "chase_sound": null,
+  "custom_sound": null,
+  "detect_custom_sound": null,
+  "detect_sound": null,
   "frame_speed": 1,
   "frames": [
     [
@@ -136,9 +141,12 @@
     ]
   ],
   "grid": 64,
-  "name": "SPRITE-JUMP_COP_COPY",
+  "hit_custom_sound": null,
+  "hit_sound": null,
+  "name": "MONSTER_COPY",
   "original": true,
-  "severity": 1,
+  "severity": 3,
+  "sound": 6,
   "version": 3,
   "watabou": true
 }

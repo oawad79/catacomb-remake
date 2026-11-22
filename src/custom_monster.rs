@@ -14,6 +14,8 @@ use crate::art::{
     BLACK, BLUE, BROWN, CYAN, DGRAY, GREEN, LBLUE, LCYAN, LGRAY, LGREEN, LMAGENTA, LRED, MAGENTA,
     RED, Rgba, WHITE, YELLOW,
 };
+use crate::audio::{SOUND_COUNT, Sfx};
+use crate::custom_sound;
 
 /// Side of each designer frame, in pixels. Four times the original 16x16
 /// canvas, drawn at quarter-size cells so it keeps the same screen footprint.
@@ -36,6 +38,8 @@ pub const DEFAULT_FRAME_SPEED: u8 = 4;
 /// and slow breathing animations are possible.
 pub const FRAME_INTERVALS: [f32; MAX_FRAME_SPEED as usize] =
     [1.0, 0.75, 0.5, 0.35, 1.0 / 6.0, 0.1, 1.0 / 20.0, 1.0 / 30.0];
+/// Default signature sound: the original monster-hit effect.
+pub const DEFAULT_SOUND: u8 = Sfx::TagMon as u8;
 /// How many custom monsters the editor palette can expose at once.
 pub const MAX: usize = 16;
 /// The eight original monsters are also available as designer templates.
@@ -45,6 +49,13 @@ pub const BUILTIN_NAMES: [&str; 8] = [
 pub const BUILTIN_COUNT: usize = BUILTIN_NAMES.len();
 /// Relative danger of each original monster, reused when copying one as a template.
 const BUILTIN_SEVERITIES: [u8; BUILTIN_COUNT] = [1, 2, 3, 3, 5, 4, 2, 2];
+/// Original shooters keep the firing effect; walkers use the monster-hit effect.
+fn builtin_sound(kind: u8) -> u8 {
+    match kind {
+        3 | 4 | 6 | 7 => Sfx::Shot as u8,
+        _ => DEFAULT_SOUND,
+    }
+}
 /// Designer severity range. Higher means more damage, speed, size and spawns.
 pub const MIN_SEVERITY: u8 = 1;
 pub const MAX_SEVERITY: u8 = 5;
@@ -55,6 +66,31 @@ pub fn clamp_severity(value: u8) -> u8 {
 
 pub fn clamp_frame_speed(value: u8) -> u8 {
     value.clamp(MIN_FRAME_SPEED, MAX_FRAME_SPEED)
+}
+
+/// Clamp a saved sound id to the original `SOUNDS.CAT` effect range.
+pub fn clamp_sound(value: u8) -> u8 {
+    if (value as usize) < SOUND_COUNT {
+        value
+    } else {
+        DEFAULT_SOUND
+    }
+}
+
+fn optional_sound(value: &serde_json::Value, key: &str) -> Option<u8> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|sound| (*sound as usize) < SOUND_COUNT)
+}
+
+fn optional_custom_sound(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(custom_sound::clean_id)
 }
 
 /// Seconds between frames for one designer speed value.
@@ -101,6 +137,7 @@ pub fn builtin_monster(kind: u8) -> CustomMonster {
     monster.base_kind = kind;
     monster.original = true;
     monster.severity = BUILTIN_SEVERITIES[kind as usize];
+    monster.sound = builtin_sound(kind);
     let (art, size) = crate::monster_art::frames(kind);
     monster.frames.clear();
     for frame in art.iter().take(MAX_FRAMES) {
@@ -148,6 +185,21 @@ pub struct CustomMonster {
     pub watabou: bool,
     /// 1..=5. Higher severity means stronger, faster, larger, and more spawns.
     pub severity: u8,
+    /// Fallback index into the original `SOUNDS.CAT` effects. Used when no
+    /// generated sound id is set.
+    pub sound: u8,
+    /// Id of a generated sound in `assets/custom/sounds`, if one was assigned.
+    /// This takes priority over `sound` so a custom creature can have its own
+    /// voice without touching the bundled 18 effects.
+    pub custom_sound: Option<String>,
+    /// Optional state sounds. When unset, the game falls back to the original
+    /// event sound (or the monster's legacy signature sound where applicable).
+    pub detect_sound: Option<u8>,
+    pub detect_custom_sound: Option<String>,
+    pub chase_sound: Option<u8>,
+    pub chase_custom_sound: Option<String>,
+    pub hit_sound: Option<u8>,
+    pub hit_custom_sound: Option<String>,
 }
 
 impl CustomMonster {
@@ -160,6 +212,14 @@ impl CustomMonster {
             original: false,
             watabou: false,
             severity: MIN_SEVERITY,
+            sound: DEFAULT_SOUND,
+            custom_sound: None,
+            detect_sound: None,
+            detect_custom_sound: None,
+            chase_sound: None,
+            chase_custom_sound: None,
+            hit_sound: None,
+            hit_custom_sound: None,
         }
     }
 
@@ -275,6 +335,14 @@ impl CustomMonster {
             "original": self.original,
             "watabou": self.watabou,
             "severity": self.severity,
+            "sound": self.sound,
+            "custom_sound": self.custom_sound,
+            "detect_sound": self.detect_sound,
+            "detect_custom_sound": self.detect_custom_sound,
+            "chase_sound": self.chase_sound,
+            "chase_custom_sound": self.chase_custom_sound,
+            "hit_sound": self.hit_sound,
+            "hit_custom_sound": self.hit_custom_sound,
             "grid": GRID,
             "frame_speed": self.frame_speed,
             "frames": frames,
@@ -356,6 +424,24 @@ impl CustomMonster {
                     .unwrap_or(MIN_SEVERITY as u64)
                     .min(MAX_SEVERITY as u64) as u8,
             ),
+            sound: clamp_sound(
+                value
+                    .get("sound")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or(DEFAULT_SOUND),
+            ),
+            custom_sound: value
+                .get("custom_sound")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(custom_sound::clean_id),
+            detect_sound: optional_sound(value, "detect_sound"),
+            detect_custom_sound: optional_custom_sound(value, "detect_custom_sound"),
+            chase_sound: optional_sound(value, "chase_sound"),
+            chase_custom_sound: optional_custom_sound(value, "chase_custom_sound"),
+            hit_sound: optional_sound(value, "hit_sound"),
+            hit_custom_sound: optional_custom_sound(value, "hit_custom_sound"),
         })
     }
 
@@ -632,6 +718,11 @@ mod tests {
         monster.original = true;
         monster.watabou = true;
         monster.severity = 4;
+        monster.sound = Sfx::KillMon as u8;
+        monster.custom_sound = Some("MY VOICE".to_string());
+        monster.detect_custom_sound = Some("DETECT VOICE".to_string());
+        monster.chase_sound = Some(Sfx::Shot as u8);
+        monster.hit_custom_sound = Some("HIT VOICE".to_string());
         monster.set(0, 0, 14);
         monster.set(GRID - 1, GRID - 1, 0);
         monster.set(8, 8, TRANSPARENT);
@@ -647,8 +738,41 @@ mod tests {
         assert!(back.original);
         assert!(back.watabou);
         assert_eq!(back.severity, 4);
+        assert_eq!(back.sound, Sfx::KillMon as u8);
+        assert_eq!(back.custom_sound.as_deref(), Some("MY_VOICE"));
+        assert_eq!(back.detect_custom_sound.as_deref(), Some("DETECT_VOICE"));
+        assert_eq!(back.chase_sound, Some(Sfx::Shot as u8));
+        assert_eq!(back.hit_custom_sound.as_deref(), Some("HIT_VOICE"));
+        assert_eq!(back.detect_sound, None);
+        assert_eq!(back.chase_custom_sound, None);
         assert_eq!(back.frame_count(), 1);
         assert_eq!(back.frame_speed, DEFAULT_FRAME_SPEED);
+    }
+
+    #[test]
+    fn sound_defaults_and_clamps_to_the_original_bank() {
+        assert_eq!(CustomMonster::blank("X").sound, DEFAULT_SOUND);
+        assert_eq!(clamp_sound(Sfx::FoundSound as u8), Sfx::FoundSound as u8);
+        assert_eq!(clamp_sound(u8::MAX), DEFAULT_SOUND);
+        assert_eq!(builtin_monster(4).sound, Sfx::Shot as u8, "dragons shoot");
+        assert_eq!(builtin_monster(0).sound, DEFAULT_SOUND);
+
+        let legacy = serde_json::json!({
+            "version": 1,
+            "name": "OLD",
+            "pixels": vec![".".repeat(LEGACY_V1_GRID); LEGACY_V1_GRID],
+        });
+        let back = CustomMonster::from_value(&legacy).unwrap();
+        assert_eq!(
+            back.sound, DEFAULT_SOUND,
+            "old files without a sound keep working"
+        );
+        assert_eq!(back.detect_custom_sound, None);
+        assert_eq!(back.chase_custom_sound, None);
+        assert_eq!(back.hit_custom_sound, None);
+        assert_eq!(back.detect_sound, None);
+        assert_eq!(back.chase_sound, None);
+        assert_eq!(back.hit_sound, None);
     }
 
     #[test]

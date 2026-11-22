@@ -10,11 +10,12 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use crate::audio::Sfx;
+use crate::audio::{PlaySound, SOUND_COUNT, Sfx, original_sound_for_editor};
 use crate::custom_monster::{
     self, BUILTIN_COUNT as BUILTIN_MONSTER_COUNT, BUILTIN_NAMES as BUILTIN_MONSTER_NAMES,
     CustomMonster, GRID as MONSTER_GRID, TRANSPARENT,
 };
+use crate::custom_sound::{self, CustomSoundFile};
 use crate::level::{
     self, Goal, Level, MAP_H, MAP_W, MonsterSpawn, T_DOOR_H, T_DOOR_V, T_FLOOR, T_KEY, T_POTION,
     T_SCROLL, T_SECRET_GATE, T_TELEPORTER,
@@ -158,6 +159,7 @@ pub enum Mode {
     Config,
     Editor,
     MonsterDesigner,
+    SoundDesigner,
     Playing,
     LevelComplete,
     Dead,
@@ -173,6 +175,7 @@ pub enum TitleRow {
     Config,
     Editor,
     Monster,
+    Sound,
     Start,
 }
 
@@ -225,29 +228,30 @@ pub const DESIGNER_PIXEL: f32 = 4.0;
 pub const DESIGNER_PANEL_X: f32 = 320.0;
 pub const DESIGNER_PANEL_W: f32 = 304.0;
 pub const DESIGNER_PALETTE_X: f32 = 336.0;
-pub const DESIGNER_PALETTE_Y: f32 = 104.0;
+pub const DESIGNER_PALETTE_Y: f32 = 108.0;
 pub const DESIGNER_PALETTE_CELL: f32 = 18.0;
 pub const DESIGNER_PALETTE_GAP: f32 = 4.0;
 pub const DESIGNER_PALETTE_COLS: usize = 6;
 /// Original-monster and saved-monster thumbnails. Clicking one copies it into
 /// a new work-in-progress monster, so the template itself is never edited.
 pub const DESIGNER_TEMPLATE_X: f32 = 478.0;
-pub const DESIGNER_TEMPLATE_Y: f32 = 216.0;
+pub const DESIGNER_TEMPLATE_Y: f32 = 220.0;
 pub const DESIGNER_TEMPLATE_CELL: f32 = 12.0;
 pub const DESIGNER_TEMPLATE_GAP: f32 = 2.0;
 pub const DESIGNER_TEMPLATE_COLS: usize = 8;
 pub const DESIGNER_TEMPLATE_ROWS: usize = 3;
-/// Compact button geometry. Every designer control draws only its own text;
-/// there are no separate captions above or beside the buttons.
+/// Flat terminal-style controls. These are hit regions only: the designer
+/// renders text (and a thin caret/underline), never raised boxes or frames.
 pub const DESIGNER_ACTION_MARGIN: f32 = 8.0;
-pub const DESIGNER_ACTION_H: f32 = 20.0;
-pub const DESIGNER_ACTION_GAP: f32 = 4.0;
-pub const DESIGNER_ACTION_W: f32 = 54.0;
-pub const DESIGNER_ACTION_ROW_Y: f32 = 272.0;
+pub const DESIGNER_ACTION_H: f32 = 18.0;
+pub const DESIGNER_ACTION_GAP: f32 = 8.0;
+pub const DESIGNER_ACTION_ROW_Y: f32 = 280.0;
 pub const DESIGNER_FIELD_Y: f32 = 28.0;
-pub const DESIGNER_SELECTOR_Y: f32 = 54.0;
-pub const DESIGNER_SELECTOR_W: f32 = 194.0;
-pub const DESIGNER_DELETE_W: f32 = 90.0;
+pub const DESIGNER_SELECTOR_Y: f32 = 50.0;
+pub const DESIGNER_SELECTOR_W: f32 = 190.0;
+/// Signature-sound row opens the generator from between behavior and palette.
+pub const DESIGNER_SOUND_Y: f32 = 70.0;
+pub const DESIGNER_DELETE_W: f32 = 56.0;
 pub const DESIGNER_SMALL_BUTTON: f32 = 18.0;
 /// Animation thumbnails and add/remove buttons sit between canvas and options.
 pub const DESIGNER_FRAME_X: f32 = 32.0;
@@ -272,6 +276,25 @@ pub const DESIGNER_SEVERITY_X: f32 = 176.0;
 pub const DESIGNER_SEVERITY_LESS_X: f32 = 232.0;
 pub const DESIGNER_SEVERITY_MORE_X: f32 = 272.0;
 
+/// Sound generator layout, shared by text hit-tests and the flat renderer.
+pub const SOUND_WAVE_X: f32 = 16.0;
+pub const SOUND_WAVE_Y: f32 = 42.0;
+pub const SOUND_WAVE_W: f32 = 356.0;
+pub const SOUND_WAVE_H: f32 = 112.0;
+pub const SOUND_LIST_X: f32 = 388.0;
+pub const SOUND_LIST_Y: f32 = 52.0;
+pub const SOUND_LIST_ROW_H: f32 = 16.0;
+pub const SOUND_LIST_ROWS: usize = 13;
+pub const SOUND_FIELD_X: f32 = 16.0;
+pub const SOUND_NAME_Y: f32 = 178.0;
+pub const SOUND_SCORE_Y: f32 = 202.0;
+pub const SOUND_PRIORITY_Y: f32 = 226.0;
+pub const SOUND_SAMPLES_Y: f32 = 246.0;
+pub const SOUND_FIELD_W: f32 = 356.0;
+pub const SOUND_ACTION_Y: f32 = 340.0;
+pub const SOUND_ACTION_H: f32 = 12.0;
+pub const SOUND_MARGIN: f32 = 16.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditorSource {
     New,
@@ -295,6 +318,7 @@ pub enum EditorRow {
 pub enum DesignerAction {
     Name,
     Base,
+    Sound,
     Delete,
     FrameAdd,
     FrameDel,
@@ -313,6 +337,32 @@ pub enum DesignerOption {
     SeverityMore,
     SpeedLess,
     SpeedMore,
+}
+
+/// Flat controls in the sound generator. Each one is text-only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoundAction {
+    Name,
+    Score,
+    PriorityLess,
+    PriorityMore,
+    SamplesLess,
+    SamplesMore,
+    Target,
+    Preview,
+    Save,
+    Assign,
+    Delete,
+    Back,
+}
+
+/// Which text/numeric row receives keyboard input in the generator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoundField {
+    Name,
+    Score,
+    Priority,
+    Samples,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -546,6 +596,12 @@ pub fn designer_action_rect(action: DesignerAction) -> (f32, f32, f32, f32) {
             DESIGNER_SELECTOR_W,
             DESIGNER_ACTION_H,
         ),
+        DesignerAction::Sound => (
+            x,
+            DESIGNER_SOUND_Y,
+            DESIGNER_PANEL_W - DESIGNER_ACTION_MARGIN * 2.0,
+            DESIGNER_ACTION_H,
+        ),
         DesignerAction::Delete => (
             x + DESIGNER_SELECTOR_W + DESIGNER_ACTION_GAP,
             DESIGNER_SELECTOR_Y,
@@ -569,20 +625,15 @@ pub fn designer_action_rect(action: DesignerAction) -> (f32, f32, f32, f32) {
         | DesignerAction::Load
         | DesignerAction::Image
         | DesignerAction::Back => {
-            let slot = match action {
-                DesignerAction::Save => 0,
-                DesignerAction::Clear => 1,
-                DesignerAction::Load => 2,
-                DesignerAction::Image => 3,
-                DesignerAction::Back => 4,
+            let (offset, width) = match action {
+                DesignerAction::Save => (0.0, 44.0),
+                DesignerAction::Clear => (52.0, 48.0),
+                DesignerAction::Load => (108.0, 44.0),
+                DesignerAction::Image => (160.0, 48.0),
+                DesignerAction::Back => (216.0, 44.0),
                 _ => unreachable!(),
             };
-            (
-                x + slot as f32 * (DESIGNER_ACTION_W + DESIGNER_ACTION_GAP),
-                DESIGNER_ACTION_ROW_Y,
-                DESIGNER_ACTION_W,
-                DESIGNER_ACTION_H,
-            )
+            (x + offset, DESIGNER_ACTION_ROW_Y, width, DESIGNER_ACTION_H)
         }
     }
 }
@@ -614,9 +665,10 @@ pub fn designer_template_at(x: f32, y: f32, count: usize) -> Option<usize> {
 
 /// Designer action button under a virtual position.
 pub fn designer_action_at(x: f32, y: f32) -> Option<DesignerAction> {
-    const ACTIONS: [DesignerAction; 8] = [
+    const ACTIONS: [DesignerAction; 9] = [
         DesignerAction::Name,
         DesignerAction::Base,
+        DesignerAction::Sound,
         DesignerAction::Delete,
         DesignerAction::Save,
         DesignerAction::Clear,
@@ -628,6 +680,101 @@ pub fn designer_action_at(x: f32, y: f32) -> Option<DesignerAction> {
         let (bx, by, w, h) = designer_action_rect(*action);
         x >= bx && x < bx + w && y >= by && y < by + h
     })
+}
+
+/// Rectangle of one flat sound-generator text control.
+pub fn sound_control_rect(action: SoundAction) -> (f32, f32, f32, f32) {
+    match action {
+        SoundAction::Name => (SOUND_FIELD_X, SOUND_NAME_Y, SOUND_FIELD_W, SOUND_ACTION_H),
+        SoundAction::Score => (SOUND_FIELD_X, SOUND_SCORE_Y, SOUND_FIELD_W, SOUND_ACTION_H),
+        SoundAction::PriorityLess => (
+            SOUND_FIELD_X + 92.0,
+            SOUND_PRIORITY_Y,
+            SOUND_ACTION_H,
+            SOUND_ACTION_H,
+        ),
+        SoundAction::PriorityMore => (
+            SOUND_FIELD_X + 180.0,
+            SOUND_PRIORITY_Y,
+            SOUND_ACTION_H,
+            SOUND_ACTION_H,
+        ),
+        SoundAction::SamplesLess => (
+            SOUND_FIELD_X + 92.0,
+            SOUND_SAMPLES_Y,
+            SOUND_ACTION_H,
+            SOUND_ACTION_H,
+        ),
+        SoundAction::SamplesMore => (
+            SOUND_FIELD_X + 180.0,
+            SOUND_SAMPLES_Y,
+            SOUND_ACTION_H,
+            SOUND_ACTION_H,
+        ),
+        SoundAction::Target
+        | SoundAction::Preview
+        | SoundAction::Save
+        | SoundAction::Assign
+        | SoundAction::Delete
+        | SoundAction::Back => {
+            let (offset, width) = match action {
+                SoundAction::Target => (0.0, 92.0),
+                SoundAction::Preview => (100.0, 72.0),
+                SoundAction::Save => (180.0, 56.0),
+                SoundAction::Assign => (244.0, 68.0),
+                SoundAction::Delete => (320.0, 68.0),
+                SoundAction::Back => (396.0, 52.0),
+                _ => unreachable!(),
+            };
+            (SOUND_MARGIN + offset, SOUND_ACTION_Y, width, SOUND_ACTION_H)
+        }
+    }
+}
+
+/// Sound-generator control under a virtual position.
+pub fn sound_control_at(x: f32, y: f32) -> Option<SoundAction> {
+    const ACTIONS: [SoundAction; 12] = [
+        SoundAction::Name,
+        SoundAction::Score,
+        SoundAction::PriorityLess,
+        SoundAction::PriorityMore,
+        SoundAction::SamplesLess,
+        SoundAction::SamplesMore,
+        SoundAction::Target,
+        SoundAction::Preview,
+        SoundAction::Save,
+        SoundAction::Assign,
+        SoundAction::Delete,
+        SoundAction::Back,
+    ];
+    ACTIONS.into_iter().find(|action| {
+        let (ax, ay, w, h) = sound_control_rect(*action);
+        x >= ax && x < ax + w && y >= ay && y < ay + h
+    })
+}
+
+/// Top row of the sound list for a selection that may be scrolled out of view.
+pub fn sound_list_offset(selection: usize, count: usize) -> usize {
+    if count <= SOUND_LIST_ROWS {
+        return 0;
+    }
+    selection
+        .saturating_sub(SOUND_LIST_ROWS - 1)
+        .min(count - SOUND_LIST_ROWS)
+}
+
+/// Absolute sound-list entry under a virtual position, if any.
+pub fn sound_row_at(x: f32, y: f32, selection: usize, count: usize) -> Option<usize> {
+    if x < SOUND_LIST_X || x >= VIRTUAL_W - SOUND_MARGIN || count == 0 {
+        return None;
+    }
+    let local = y - SOUND_LIST_Y;
+    if local < 0.0 {
+        return None;
+    }
+    let row = (local / SOUND_LIST_ROW_H) as usize;
+    let index = sound_list_offset(selection, count) + row;
+    (row < SOUND_LIST_ROWS && index < count).then_some(index)
 }
 
 /// Source checkboxes, severity arrows and animation-speed arrows.
@@ -861,6 +1008,74 @@ impl MonsterDesignerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundTarget {
+    Detect,
+    Chase,
+    Hit,
+    Signature,
+}
+
+impl SoundTarget {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Detect => "DETECT",
+            Self::Chase => "CHASE",
+            Self::Hit => "HIT",
+            Self::Signature => "SIGNATURE",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Detect => Self::Chase,
+            Self::Chase => Self::Hit,
+            Self::Hit => Self::Signature,
+            Self::Signature => Self::Detect,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SoundDesignerState {
+    /// Work-in-progress sound. `path` stays empty until it is saved.
+    pub draft: CustomSoundFile,
+    pub field: SoundField,
+    pub selection: usize,
+    pub hover: Option<SoundAction>,
+    pub hover_row: Option<usize>,
+    /// Which monster sound slot ASSIGN writes when opened from the designer.
+    pub target: SoundTarget,
+    /// Opening from MONSTER lets SAVE/ASSIGN write back to `game.designer`.
+    pub return_to_designer: bool,
+    pub message: String,
+}
+
+impl SoundDesignerState {
+    fn new() -> SoundDesignerState {
+        let score = custom_sound::DEFAULT_SCORE.to_string();
+        let data = custom_sound::compile_score(&score).unwrap_or_default();
+        SoundDesignerState {
+            draft: CustomSoundFile {
+                id: "SOUND".to_string(),
+                path: PathBuf::new(),
+                title: "SOUND".to_string(),
+                priority: custom_sound::DEFAULT_PRIORITY,
+                samples: custom_sound::DEFAULT_SAMPLES,
+                score,
+                data,
+            },
+            field: SoundField::Score,
+            selection: Sfx::TagMon as usize,
+            hover: None,
+            hover_row: None,
+            target: SoundTarget::Detect,
+            return_to_designer: false,
+            message: "TYPE A SCORE  A4:4, -:2, C5:8".to_string(),
+        }
+    }
+}
+
 pub struct Player {
     pub x: f32,
     pub y: f32,
@@ -973,6 +1188,8 @@ pub struct Monster {
     pub touch_cd: f32,
     pub shoot_cd: f32,
     pub dead_timer: f32,
+    /// One-shot state sounds; reset when the monster loses alertness.
+    pub chase_announced: bool,
 }
 
 impl Monster {
@@ -1035,6 +1252,7 @@ impl Monster {
             touch_cd: 0.0,
             shoot_cd,
             dead_timer: 0.0,
+            chase_announced: false,
         }
     }
 
@@ -1114,6 +1332,13 @@ pub struct Game {
     pub custom_monsters: Vec<CustomMonster>,
     /// Full state of the pixel-art monster designer.
     pub designer: MonsterDesignerState,
+    /// Full state of the PC-speaker sound generator.
+    pub sound_designer: SoundDesignerState,
+    /// Saved generated sounds, kept in load order for the generator list.
+    pub custom_sounds: Vec<CustomSoundFile>,
+    /// Set when a generated sound is saved or deleted so the front end can
+    /// refresh the mixer's custom-sound map.
+    pub custom_sounds_dirty: bool,
     /// True while playtesting the editor's current level, so finishing it
     /// returns to the editor instead of advancing the bundled campaign.
     pub editor_test: bool,
@@ -1143,7 +1368,7 @@ pub struct Game {
     attract_turn: f32,
     /// Sound effects requested by this frame's simulation. The front end
     /// drains these into the audio mixer after every update.
-    pub sounds: Vec<Sfx>,
+    pub sounds: Vec<PlaySound>,
     /// Stops the "blocked" bump from retriggering every frame while the player
     /// leans on a wall.
     blocked_cd: f32,
@@ -1251,6 +1476,54 @@ fn dir_from_vec(dx: f32, dy: f32) -> u32 {
 
 fn opposite_dir(dir: u32) -> u32 {
     [2, 3, 0, 1][(dir & 3) as usize]
+}
+
+/// Signature sound for one monster. Custom artwork keeps the sound chosen in
+/// the designer; original artwork and unset ids use the caller's fallback.
+fn monster_sound(custom: &[CustomMonster], m: &Monster, fallback: Sfx) -> PlaySound {
+    let Some(monster) = m.custom.and_then(|index| custom.get(index as usize)) else {
+        return PlaySound::Builtin(fallback);
+    };
+    match monster.custom_sound.as_deref() {
+        Some(id) => PlaySound::Custom(id.to_ascii_uppercase()),
+        None => PlaySound::Builtin(Sfx::from_index(monster.sound)),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MonsterSoundState {
+    Detect,
+    Chase,
+    Hit,
+}
+
+/// State sound for a custom monster. Empty slots fall back to the original
+/// event sound, as requested by the designer.
+fn monster_state_sound(
+    custom: &[CustomMonster],
+    m: &Monster,
+    state: MonsterSoundState,
+) -> PlaySound {
+    let fallback = match state {
+        MonsterSoundState::Detect => Sfx::TagMon,
+        MonsterSoundState::Chase => Sfx::TagMon,
+        MonsterSoundState::Hit => Sfx::TagPlayer,
+    };
+    let Some(monster) = m.custom.and_then(|index| custom.get(index as usize)) else {
+        return PlaySound::Builtin(fallback);
+    };
+    let (builtin, custom_id) = match state {
+        MonsterSoundState::Detect => (monster.detect_sound, monster.detect_custom_sound.as_deref()),
+        MonsterSoundState::Chase => (monster.chase_sound, monster.chase_custom_sound.as_deref()),
+        MonsterSoundState::Hit => (monster.hit_sound, monster.hit_custom_sound.as_deref()),
+    };
+    if let Some(id) = custom_id {
+        PlaySound::Custom(id.to_ascii_uppercase())
+    } else if let Some(sound) = builtin {
+        PlaySound::Builtin(Sfx::from_index(sound))
+    } else {
+        PlaySound::Builtin(fallback)
+    }
 }
 
 fn dir_delta(dir: u32) -> (f32, f32) {
@@ -1523,6 +1796,9 @@ impl Game {
             editor: EditorState::new(),
             custom_monsters: custom_monster::load_custom_monsters(),
             designer: MonsterDesignerState::new(),
+            sound_designer: SoundDesignerState::new(),
+            custom_sounds: custom_sound::load_all(),
+            custom_sounds_dirty: false,
             editor_test: false,
             watabou: false,
             total_time: 0.0,
@@ -1783,7 +2059,7 @@ impl Game {
     }
 
     fn sfx(&mut self, sound: Sfx) {
-        self.sounds.push(sound);
+        self.sounds.push(PlaySound::Builtin(sound));
     }
 
     const TITLE_ROWS: &'static [TitleRow] = &[
@@ -1792,6 +2068,7 @@ impl Game {
         TitleRow::Config,
         TitleRow::Editor,
         TitleRow::Monster,
+        TitleRow::Sound,
         TitleRow::Start,
     ];
 
@@ -1845,7 +2122,11 @@ impl Game {
                     as usize;
                 true
             }
-            TitleRow::Config | TitleRow::Editor | TitleRow::Monster | TitleRow::Start => false,
+            TitleRow::Config
+            | TitleRow::Editor
+            | TitleRow::Monster
+            | TitleRow::Sound
+            | TitleRow::Start => false,
         };
         // The title screen also acts as a live preview of the selected source.
         // Reload it so a newly checked custom monster appears as soon as the
@@ -1910,6 +2191,31 @@ impl Game {
         // SAVING reloads the custom-monster pool, so rebuild the title backdrop
         // here as well. Otherwise a monster checked for the current source is
         // invisible until the player manually changes the level row.
+        self.load_level_state(self.title_choice, true);
+    }
+
+    /// Open the sound generator, optionally tied to the monster currently in
+    /// the pixel-art designer so SAVE can also assign the new voice.
+    pub fn open_sound_designer(&mut self, from_designer: bool) {
+        self.splash = false;
+        self.custom_sounds = custom_sound::load_all();
+        self.sound_designer = SoundDesignerState::new();
+        self.sound_designer.return_to_designer = from_designer;
+        if from_designer {
+            self.sound_designer.target = SoundTarget::Detect;
+            let monster = self.designer.monster.clone();
+            self.sound_designer_sync_target_selection(&monster);
+        }
+        self.sound_designer_load_selection();
+        self.mode = Mode::SoundDesigner;
+    }
+
+    pub fn close_sound_designer(&mut self) {
+        self.mode = if self.sound_designer.return_to_designer {
+            Mode::MonsterDesigner
+        } else {
+            Mode::Title
+        };
         self.load_level_state(self.title_choice, true);
     }
 
@@ -2488,6 +2794,395 @@ impl Game {
         }
     }
 
+    // -- sound generator -----------------------------------------------------
+
+    pub fn sound_entry_count(&self) -> usize {
+        SOUND_COUNT + self.custom_sounds.len()
+    }
+
+    pub fn sound_entry_label(&self, index: usize) -> String {
+        if index < SOUND_COUNT {
+            format!("ORIGINAL  {}", Sfx::from_index(index as u8).name())
+        } else {
+            self.custom_sounds
+                .get(index - SOUND_COUNT)
+                .map(|sound| sound.title.clone())
+                .unwrap_or_else(|| "MISSING SOUND".to_string())
+        }
+    }
+
+    fn selected_sound_id(&self) -> Option<String> {
+        self.custom_sounds
+            .get(self.sound_designer.selection.checked_sub(SOUND_COUNT)?)
+            .map(|sound| sound.id.clone())
+    }
+
+    fn sound_designer_sync_target_selection(&mut self, monster: &CustomMonster) {
+        let (custom_id, builtin) = match self.sound_designer.target {
+            SoundTarget::Detect => (monster.detect_custom_sound.as_deref(), monster.detect_sound),
+            SoundTarget::Chase => (monster.chase_custom_sound.as_deref(), monster.chase_sound),
+            SoundTarget::Hit => (monster.hit_custom_sound.as_deref(), monster.hit_sound),
+            SoundTarget::Signature => (monster.custom_sound.as_deref(), Some(monster.sound)),
+        };
+        if let Some(id) = custom_id {
+            let upper = id.to_ascii_uppercase();
+            if let Some(index) = self
+                .custom_sounds
+                .iter()
+                .position(|sound| sound.id == upper)
+            {
+                self.sound_designer.selection = SOUND_COUNT + index;
+                return;
+            }
+        }
+        if let Some(sound) = builtin {
+            self.sound_designer.selection = (sound as usize).min(SOUND_COUNT - 1);
+        }
+    }
+
+    /// Copy the selected row into the editable draft, including a note-list
+    /// reconstruction for built-in effects.
+    fn sound_designer_load_selection(&mut self) {
+        let count = self.sound_entry_count().max(1);
+        self.sound_designer.selection = self.sound_designer.selection.min(count - 1);
+        let index = self.sound_designer.selection;
+        if index < SOUND_COUNT {
+            let sfx = Sfx::from_index(index as u8);
+            if let Some((priority, samples, data)) = original_sound_for_editor(index) {
+                let score = custom_sound::score_from_data(&data);
+                self.sound_designer.draft = CustomSoundFile {
+                    id: format!("ORIGINAL_{}", index),
+                    path: PathBuf::new(),
+                    title: sfx.name().to_string(),
+                    priority,
+                    samples,
+                    score,
+                    data,
+                };
+            }
+            self.sound_designer.message =
+                "ORIGINAL SELECTED - EDIT THE SCORE, THEN SAVE AS NEW".to_string();
+        } else if let Some(sound) = self.custom_sounds.get(index - SOUND_COUNT).cloned() {
+            let score = if sound.score.is_empty() {
+                custom_sound::score_from_data(&sound.data)
+            } else {
+                sound.score.clone()
+            };
+            self.sound_designer.draft = sound;
+            self.sound_designer.draft.score = score;
+            self.sound_designer.message = "SAVED SOUND LOADED".to_string();
+        }
+    }
+
+    fn sound_designer_compile(&mut self) -> Result<(), String> {
+        let score = self.sound_designer.draft.score.clone();
+        let data = custom_sound::compile_score(&score)?;
+        self.sound_designer.draft.data = data;
+        Ok(())
+    }
+
+    fn sound_designer_type(&mut self, input: &Input) {
+        let Some(ch) = input.typed else {
+            if input.backspace {
+                match self.sound_designer.field {
+                    SoundField::Name => {
+                        self.sound_designer.draft.title.pop();
+                    }
+                    SoundField::Score => {
+                        self.sound_designer.draft.score.pop();
+                    }
+                    _ => {}
+                }
+                let _ = self.sound_designer_compile();
+            }
+            return;
+        };
+        let ch = ch.to_ascii_uppercase();
+        match self.sound_designer.field {
+            SoundField::Name => {
+                if (ch.is_ascii_alphanumeric() || ch == ' ' || ch == '_' || ch == '-')
+                    && self.sound_designer.draft.title.len() < 24
+                {
+                    self.sound_designer.draft.title.push(ch);
+                }
+            }
+            SoundField::Score => {
+                if ("ABCDEFG#-R,: 0123456789".contains(ch))
+                    && self.sound_designer.draft.score.len() < 160
+                {
+                    self.sound_designer.draft.score.push(ch);
+                }
+                match self.sound_designer_compile() {
+                    Ok(()) => self.sound_designer.message = "SCORE OK".to_string(),
+                    Err(err) => self.sound_designer.message = err.to_uppercase(),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sound_designer_adjust(&mut self, delta: i16) {
+        match self.sound_designer.field {
+            SoundField::Priority => {
+                let next = self.sound_designer.draft.priority as i16 + delta * 8;
+                self.sound_designer.draft.priority = next.clamp(0, 255) as u8;
+                self.sound_designer.message =
+                    format!("PRIORITY {}", self.sound_designer.draft.priority);
+            }
+            SoundField::Samples => {
+                let next = self.sound_designer.draft.samples as i16 + delta;
+                self.sound_designer.draft.samples = next.clamp(
+                    custom_sound::MIN_SAMPLES as i16,
+                    custom_sound::MAX_SAMPLES as i16,
+                ) as u8;
+                self.sound_designer.message = format!("TICK {}", self.sound_designer.draft.samples);
+            }
+            _ => {}
+        }
+    }
+
+    fn sound_designer_move(&mut self, delta: i32) {
+        let count = self.sound_entry_count();
+        if count == 0 {
+            return;
+        }
+        self.sound_designer.selection =
+            (self.sound_designer.selection as i32 + delta).rem_euclid(count as i32) as usize;
+        self.sound_designer_load_selection();
+    }
+
+    fn sound_designer_preview(&mut self) {
+        let sound = &self.sound_designer.draft;
+        self.sounds.push(PlaySound::Raw {
+            priority: sound.priority,
+            samples: sound.samples,
+            data: sound.data.clone(),
+        });
+        self.sound_designer.message = "PREVIEWING DRAFT".to_string();
+    }
+
+    fn sound_designer_preview_selection(&mut self) {
+        if self.sound_designer.selection < SOUND_COUNT {
+            self.sounds.push(PlaySound::Builtin(Sfx::from_index(
+                self.sound_designer.selection as u8,
+            )));
+        } else if let Some(id) = self.selected_sound_id() {
+            self.sounds.push(PlaySound::Custom(id));
+        }
+    }
+
+    fn sound_designer_assign(&mut self, id: Option<String>, builtin: u8) {
+        if !self.sound_designer.return_to_designer {
+            self.sound_designer.message =
+                "OPEN FROM MONSTER DESIGNER TO ASSIGN A VOICE".to_string();
+            return;
+        }
+        let target = self.sound_designer.target;
+        let monster = &mut self.designer.monster;
+        match (target, id) {
+            (SoundTarget::Signature, Some(id)) => {
+                monster.custom_sound = Some(id.clone());
+                self.sound_designer.message = format!("ASSIGNED {id} TO SIGNATURE");
+            }
+            (SoundTarget::Signature, None) => {
+                monster.custom_sound = None;
+                monster.sound = builtin;
+                self.sound_designer.message =
+                    format!("ASSIGNED {} TO SIGNATURE", Sfx::from_index(builtin).name());
+            }
+            (SoundTarget::Detect, Some(id)) => {
+                monster.detect_custom_sound = Some(id.clone());
+                monster.detect_sound = None;
+                self.sound_designer.message = format!("ASSIGNED {id} TO DETECT");
+            }
+            (SoundTarget::Detect, None) => {
+                monster.detect_custom_sound = None;
+                monster.detect_sound = Some(builtin);
+                self.sound_designer.message =
+                    format!("ASSIGNED {} TO DETECT", Sfx::from_index(builtin).name());
+            }
+            (SoundTarget::Chase, Some(id)) => {
+                monster.chase_custom_sound = Some(id.clone());
+                monster.chase_sound = None;
+                self.sound_designer.message = format!("ASSIGNED {id} TO CHASE");
+            }
+            (SoundTarget::Chase, None) => {
+                monster.chase_custom_sound = None;
+                monster.chase_sound = Some(builtin);
+                self.sound_designer.message =
+                    format!("ASSIGNED {} TO CHASE", Sfx::from_index(builtin).name());
+            }
+            (SoundTarget::Hit, Some(id)) => {
+                monster.hit_custom_sound = Some(id.clone());
+                monster.hit_sound = None;
+                self.sound_designer.message = format!("ASSIGNED {id} TO HIT");
+            }
+            (SoundTarget::Hit, None) => {
+                monster.hit_custom_sound = None;
+                monster.hit_sound = Some(builtin);
+                self.sound_designer.message =
+                    format!("ASSIGNED {} TO HIT", Sfx::from_index(builtin).name());
+            }
+        }
+    }
+
+    fn sound_designer_assign_selected(&mut self) {
+        let index = self.sound_designer.selection;
+        if index < SOUND_COUNT {
+            let builtin = index as u8;
+            self.sound_designer_assign(None, builtin);
+        } else if let Some(id) = self.selected_sound_id() {
+            self.sound_designer_assign(Some(id), self.designer.monster.sound);
+        }
+    }
+
+    fn sound_designer_save(&mut self) {
+        if let Err(err) = self.sound_designer_compile() {
+            self.sound_designer.message = err.to_uppercase();
+            return;
+        }
+        if self.sound_designer.draft.title.trim().is_empty() {
+            self.sound_designer.draft.title = "SOUND".to_string();
+        }
+        let draft = self.sound_designer.draft.clone();
+        let mut to_save = draft.clone();
+        to_save.id = custom_sound::clean_id(&draft.title);
+        to_save.path = PathBuf::new();
+        match custom_sound::save_custom_sound(&to_save) {
+            Ok(saved) => {
+                self.custom_sounds = custom_sound::load_all();
+                self.custom_sounds_dirty = true;
+                self.sound_designer.selection = SOUND_COUNT
+                    + self
+                        .custom_sounds
+                        .iter()
+                        .position(|sound| sound.id == saved.id)
+                        .unwrap_or(0);
+                self.sound_designer.draft = saved.clone();
+                self.sound_designer.message = format!("SAVED {}", saved.id);
+                if self.sound_designer.return_to_designer {
+                    self.sound_designer_assign(Some(saved.id), self.designer.monster.sound);
+                }
+            }
+            Err(err) => self.sound_designer.message = err.to_uppercase(),
+        }
+    }
+
+    fn sound_designer_delete(&mut self) {
+        let Some(index) = self.sound_designer.selection.checked_sub(SOUND_COUNT) else {
+            self.sound_designer.message = "ORIGINAL SOUNDS CANNOT BE DELETED".to_string();
+            return;
+        };
+        let Some(sound) = self.custom_sounds.get(index).cloned() else {
+            self.sound_designer.message = "NO SAVED SOUND SELECTED".to_string();
+            return;
+        };
+        match custom_sound::delete_custom_sound_path(&sound.path) {
+            Ok(title) => {
+                if self.sound_designer.return_to_designer {
+                    let monster = &mut self.designer.monster;
+                    if monster.custom_sound.as_deref() == Some(sound.id.as_str()) {
+                        monster.custom_sound = None;
+                    }
+                    if monster.detect_custom_sound.as_deref() == Some(sound.id.as_str()) {
+                        monster.detect_custom_sound = None;
+                    }
+                    if monster.chase_custom_sound.as_deref() == Some(sound.id.as_str()) {
+                        monster.chase_custom_sound = None;
+                    }
+                    if monster.hit_custom_sound.as_deref() == Some(sound.id.as_str()) {
+                        monster.hit_custom_sound = None;
+                    }
+                }
+                self.custom_sounds = custom_sound::load_all();
+                self.custom_sounds_dirty = true;
+                self.sound_designer.selection =
+                    SOUND_COUNT + index.min(self.custom_sounds.len().saturating_sub(1));
+                if self.custom_sounds.is_empty() {
+                    self.sound_designer.selection = Sfx::TagMon as usize;
+                }
+                self.sound_designer_load_selection();
+                self.sound_designer.message = format!("DELETED {title}");
+            }
+            Err(err) => self.sound_designer.message = err.to_uppercase(),
+        }
+    }
+
+    fn sound_designer_update(&mut self, input: &Input) {
+        if input.menu_up {
+            self.sound_designer_move(-1);
+        }
+        if input.menu_down {
+            self.sound_designer_move(1);
+        }
+        self.sound_designer_type(input);
+        if input.menu_delta < 0 {
+            self.sound_designer_adjust(-1);
+        }
+        if input.menu_delta > 0 {
+            self.sound_designer_adjust(1);
+        }
+        if input.start_pressed {
+            self.sound_designer_save();
+            return;
+        }
+        let Some((x, y)) = input.mouse_pos else {
+            self.sound_designer.hover = None;
+            self.sound_designer.hover_row = None;
+            return;
+        };
+        let count = self.sound_entry_count();
+        self.sound_designer.hover = sound_control_at(x, y);
+        self.sound_designer.hover_row = sound_row_at(x, y, self.sound_designer.selection, count);
+        if !input.mouse_pressed || !input.mouse_left {
+            return;
+        }
+        if let Some(row) = sound_row_at(x, y, self.sound_designer.selection, count) {
+            self.sound_designer.selection = row;
+            self.sound_designer_load_selection();
+            self.sound_designer_preview_selection();
+            return;
+        }
+        let Some(action) = sound_control_at(x, y) else {
+            return;
+        };
+        match action {
+            SoundAction::Name => self.sound_designer.field = SoundField::Name,
+            SoundAction::Score => self.sound_designer.field = SoundField::Score,
+            SoundAction::PriorityLess => {
+                self.sound_designer.field = SoundField::Priority;
+                self.sound_designer_adjust(-1);
+            }
+            SoundAction::PriorityMore => {
+                self.sound_designer.field = SoundField::Priority;
+                self.sound_designer_adjust(1);
+            }
+            SoundAction::SamplesLess => {
+                self.sound_designer.field = SoundField::Samples;
+                self.sound_designer_adjust(-1);
+            }
+            SoundAction::SamplesMore => {
+                self.sound_designer.field = SoundField::Samples;
+                self.sound_designer_adjust(1);
+            }
+            SoundAction::Target => {
+                self.sound_designer.target = self.sound_designer.target.next();
+                if self.sound_designer.return_to_designer {
+                    let monster = self.designer.monster.clone();
+                    self.sound_designer_sync_target_selection(&monster);
+                    self.sound_designer_load_selection();
+                }
+                self.sound_designer.message =
+                    format!("ASSIGN TARGET: {}", self.sound_designer.target.name());
+            }
+            SoundAction::Preview => self.sound_designer_preview(),
+            SoundAction::Save => self.sound_designer_save(),
+            SoundAction::Assign => self.sound_designer_assign_selected(),
+            SoundAction::Delete => self.sound_designer_delete(),
+            SoundAction::Back => self.close_sound_designer(),
+        }
+    }
+
     fn designer_activate(&mut self, action: DesignerAction) {
         match action {
             DesignerAction::Name => {
@@ -2499,6 +3194,7 @@ impl Game {
                 self.designer.monster.base_kind = kind as u8;
                 self.designer.message = format!("BEHAVIOR {}", monster_behavior_name(kind as u8));
             }
+            DesignerAction::Sound => self.open_sound_designer(true),
             DesignerAction::FrameAdd => self.designer_add_frame(),
             DesignerAction::FrameDel => self.designer_delete_frame(),
             DesignerAction::Save => self.designer_save(),
@@ -2874,6 +3570,7 @@ impl Game {
                 Mode::Config => self.close_config(),
                 Mode::Editor => self.close_editor(),
                 Mode::MonsterDesigner => self.close_designer(),
+                Mode::SoundDesigner => self.close_sound_designer(),
                 Mode::Playing | Mode::LevelComplete | Mode::Dead if self.editor_test => {
                     self.editor_test = false;
                     self.mode = Mode::Editor;
@@ -2918,6 +3615,7 @@ impl Game {
                         TitleRow::Config => self.open_config(),
                         TitleRow::Editor => self.open_editor(),
                         TitleRow::Monster => self.open_designer(),
+                        TitleRow::Sound => self.open_sound_designer(false),
                         _ => {
                             let lv = self.title_choice;
                             self.start_new_game(lv);
@@ -2971,6 +3669,7 @@ impl Game {
                 self.designer_tick(dt);
                 self.designer_update(input);
             }
+            Mode::SoundDesigner => self.sound_designer_update(input),
             Mode::Playing => {
                 self.total_time += dt;
                 self.update_player(dt, input);
@@ -3427,7 +4126,7 @@ impl Game {
         let mut total_damage = 0.0f32;
         let mut new_shots: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
         let mut new_effects: Vec<Effect> = Vec::new();
-        let mut sounds: Vec<Sfx> = Vec::new();
+        let mut sounds: Vec<PlaySound> = Vec::new();
 
         // One BFS per distinct body size per frame is cheap on the active area and
         // lets dormant monsters sweep toward the player while alerted ones
@@ -3478,6 +4177,11 @@ impl Game {
                     m.dir = 0;
                     m.roam_dir = 0;
                     m.roam_turn = 0.5 + rand_unit() * 1.5;
+                    sounds.push(monster_state_sound(
+                        &self.custom_monsters,
+                        m,
+                        MonsterSoundState::Detect,
+                    ));
                 }
                 if m.active
                     && (left < px - 21.0 || left > px + 23.0 || top < py - 21.0 || top > py + 23.0)
@@ -3486,6 +4190,7 @@ impl Game {
                     m.roam_dir = m.dir;
                     m.roam_turn = 0.4 + rand_unit() * 1.8;
                     m.step_acc = 0.0;
+                    m.chase_announced = false;
                 }
 
                 if m.is_turret() {
@@ -3497,7 +4202,7 @@ impl Game {
                             (-1.0, 0.0)
                         };
                         m.shoot_cd = 0.9 + rand_unit() * 0.7;
-                        sounds.push(Sfx::Shot);
+                        sounds.push(monster_sound(&self.custom_monsters, m, Sfx::Shot));
                         new_shots.push((
                             m.x + dx * 0.6,
                             m.y + dy * 0.6,
@@ -3533,7 +4238,7 @@ impl Game {
                     let vx = ax * s;
                     let vy = ay * s;
                     new_shots.push((m.x + ax * 0.6, m.y + ay * 0.6, vx, vy, big));
-                    sounds.push(Sfx::Shot);
+                    sounds.push(monster_sound(&self.custom_monsters, m, Sfx::Shot));
                     new_effects.push(Effect {
                         x: m.x,
                         y: m.y,
@@ -3557,6 +4262,14 @@ impl Game {
                 // independently instead of retriggering the animation every
                 // render frame.
                 if m.active && dist > 0.6 {
+                    if !m.chase_announced {
+                        m.chase_announced = true;
+                        sounds.push(monster_state_sound(
+                            &self.custom_monsters,
+                            m,
+                            MonsterSoundState::Chase,
+                        ));
+                    }
                     // Alerted monsters follow the BFS field, so losing line of
                     // sight no longer makes them press into a wall. The old
                     // greedy preference is still in `chase_step_dirs` as a
@@ -3635,6 +4348,11 @@ impl Game {
                 if td < reach && m.touch_cd <= 0.0 {
                     m.touch_cd = 0.65;
                     total_damage += m.damage;
+                    sounds.push(monster_state_sound(
+                        &self.custom_monsters,
+                        m,
+                        MonsterSoundState::Hit,
+                    ));
                 }
             }
         }
@@ -3698,7 +4416,8 @@ impl Game {
     fn update_shots(&mut self, dt: f32) {
         let mut new_effects: Vec<Effect> = Vec::new();
         let mut damage_to_player = 0.0f32;
-        let mut sounds: Vec<Sfx> = Vec::new();
+        let mut sounds: Vec<PlaySound> = Vec::new();
+        let custom_monsters = &self.custom_monsters;
 
         let (plx, ply) = (self.player.x, self.player.y);
         {
@@ -3740,7 +4459,7 @@ impl Game {
                             _ => T_FLOOR,
                         };
                         level.set_tile(tx, ty, replacement);
-                        sounds.push(Sfx::TagWall);
+                        sounds.push(PlaySound::Builtin(Sfx::TagWall));
                         new_effects.push(Effect {
                             x: s.x,
                             y: s.y,
@@ -3758,7 +4477,7 @@ impl Game {
 
                     if Level::blocks_shot(tile) {
                         s.life = 0.0;
-                        sounds.push(Sfx::TagWall);
+                        sounds.push(PlaySound::Builtin(Sfx::TagWall));
                         new_effects.push(Effect {
                             x: s.x,
                             y: s.y,
@@ -3819,7 +4538,11 @@ impl Game {
                                     m.hp <= 0
                                 };
                                 m.hurt = 0.35;
-                                sounds.push(if killed { Sfx::KillMon } else { Sfx::TagMon });
+                                sounds.push(monster_sound(
+                                    custom_monsters,
+                                    m,
+                                    if killed { Sfx::KillMon } else { Sfx::TagMon },
+                                ));
                                 new_effects.push(Effect {
                                     x: s.x,
                                     y: s.y,
@@ -3991,7 +4714,7 @@ mod tests {
         assert!(g.sounds.is_empty(), "charging should not play a shot sound");
         step(&mut g, 1, &Input::default());
         assert!(
-            g.sounds.contains(&Sfx::Shot),
+            g.sounds.contains(&PlaySound::Builtin(Sfx::Shot)),
             "releasing fire should request SHOTSND, got {:?}",
             g.sounds
         );
@@ -4151,6 +4874,71 @@ mod tests {
             art.frame_index_at_time(monster.frame_time),
             1,
             "the second frame should be visible after three logic frames at max speed"
+        );
+    }
+
+    #[test]
+    fn custom_monsters_use_their_selected_signature_sound() {
+        let mut art = CustomMonster::blank("VOICE");
+        art.sound = Sfx::Spell as u8;
+        let mut monster = Monster::new(0, 0.0, 0.0);
+        assert_eq!(
+            monster_sound(&[], &monster, Sfx::KillMon),
+            PlaySound::Builtin(Sfx::KillMon)
+        );
+        monster.custom = Some(0);
+        assert_eq!(
+            monster_sound(&[art.clone()], &monster, Sfx::KillMon),
+            PlaySound::Builtin(Sfx::Spell)
+        );
+
+        art.custom_sound = Some("MY_VOICE".to_string());
+        assert_eq!(
+            monster_sound(&[art], &monster, Sfx::KillMon),
+            PlaySound::Custom("MY_VOICE".to_string())
+        );
+    }
+
+    #[test]
+    fn monster_state_sounds_play_on_detect_chase_and_hit() {
+        let mut g = room();
+        let mut art = CustomMonster::blank("STATEFUL");
+        art.detect_custom_sound = Some("DETECT_SND".to_string());
+        art.chase_custom_sound = Some("CHASE_SND".to_string());
+        art.hit_custom_sound = Some("HIT_SND".to_string());
+        let custom_index = g.custom_monsters.len() as u8;
+        g.custom_monsters.push(art);
+
+        let (px, py) = (g.player.x, g.player.y);
+        let mut monster = Monster::new(0, px + 2.0, py);
+        monster.custom = Some(custom_index);
+        monster.touch_cd = 0.0;
+        g.monsters.push(monster);
+
+        step(&mut g, 1, &Input::default());
+        assert!(
+            g.sounds
+                .contains(&PlaySound::Custom("DETECT_SND".to_string())),
+            "seeing the player should play detect sound, got {:?}",
+            g.sounds
+        );
+        assert!(
+            g.sounds
+                .contains(&PlaySound::Custom("CHASE_SND".to_string())),
+            "starting to chase should play chase sound, got {:?}",
+            g.sounds
+        );
+
+        // Force contact to verify hit sound.
+        g.monsters[0].x = g.player.x;
+        g.monsters[0].y = g.player.y;
+        g.monsters[0].touch_cd = 0.0;
+        g.sounds.clear();
+        step(&mut g, 1, &Input::default());
+        assert!(
+            g.sounds.contains(&PlaySound::Custom("HIT_SND".to_string())),
+            "hitting the player should play hit sound, got {:?}",
+            g.sounds
         );
     }
 
@@ -4479,7 +5267,7 @@ mod tests {
     fn title_focus_navigates_rows_and_changes_the_selected_value() {
         let mut g = Game::new();
         assert_eq!(g.title_focus_row(), TitleRow::Mode);
-        assert_eq!(g.title_rows().len(), 6);
+        assert_eq!(g.title_rows().len(), 7);
 
         step(
             &mut g,
@@ -4511,7 +5299,7 @@ mod tests {
 
         step(
             &mut g,
-            5,
+            6,
             &Input {
                 menu_down: true,
                 ..Default::default()
@@ -4532,7 +5320,7 @@ mod tests {
             },
         );
         assert!(g.watabou);
-        assert_eq!(g.title_rows().len(), 6, "seed and size rows were removed");
+        assert_eq!(g.title_rows().len(), 7, "seed and size rows were removed");
 
         step(
             &mut g,
@@ -4639,10 +5427,11 @@ mod tests {
                 TitleRow::Config,
                 TitleRow::Editor,
                 TitleRow::Monster,
+                TitleRow::Sound,
                 TitleRow::Start
             ]
         );
-        assert_eq!(g.title_rows().len(), 6);
+        assert_eq!(g.title_rows().len(), 7);
     }
 
     #[test]
@@ -6421,6 +7210,74 @@ mod tests {
         assert_eq!(g.designer.monster.frame_count(), 3);
         assert_eq!(designer_template_count(g.custom_monsters.len()), count);
         assert_eq!(g.designer.template_index, slot);
+    }
+
+    #[test]
+    fn designer_sound_control_opens_the_generator() {
+        let mut g = Game::new();
+        g.open_designer();
+        let before = g.designer.monster.sound;
+        let sound = designer_action_center(DesignerAction::Sound);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(sound),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.mode, Mode::SoundDesigner);
+        assert!(g.sound_designer.return_to_designer);
+        assert_eq!(g.designer.monster.sound, before);
+    }
+
+    #[test]
+    fn sound_generator_assigns_builtin_and_custom_voices() {
+        let mut g = Game::new();
+        g.open_designer();
+        g.designer.monster.sound = Sfx::Spell as u8;
+        g.designer.monster.custom_sound = Some("OLD_VOICE".to_string());
+        g.open_sound_designer(true);
+        g.sound_designer.target = SoundTarget::Signature;
+
+        g.sound_designer.selection = Sfx::Shot as usize;
+        g.sound_designer_assign_selected();
+        assert_eq!(g.designer.monster.sound, Sfx::Shot as u8);
+        assert_eq!(g.designer.monster.custom_sound, None);
+
+        g.sound_designer_assign(Some("NEW_VOICE".to_string()), Sfx::Shot as u8);
+        assert_eq!(
+            g.designer.monster.custom_sound.as_deref(),
+            Some("NEW_VOICE")
+        );
+        assert_eq!(g.designer.monster.sound, Sfx::Shot as u8);
+
+        g.sound_designer.target = SoundTarget::Detect;
+        g.sound_designer_assign(Some("DETECT_VOICE".to_string()), Sfx::TagMon as u8);
+        assert_eq!(
+            g.designer.monster.detect_custom_sound.as_deref(),
+            Some("DETECT_VOICE")
+        );
+    }
+
+    #[test]
+    fn sound_generator_preview_queues_a_raw_score() {
+        let mut g = Game::new();
+        g.open_sound_designer(false);
+        g.sounds.clear();
+        g.sound_designer.draft.score = "A4:4, -:2, C5:8".to_string();
+        g.sound_designer_compile().unwrap();
+        g.sound_designer_preview();
+        assert_eq!(
+            g.sounds,
+            vec![PlaySound::Raw {
+                priority: g.sound_designer.draft.priority,
+                samples: g.sound_designer.draft.samples,
+                data: g.sound_designer.draft.data.clone(),
+            }]
+        );
     }
 
     #[test]
