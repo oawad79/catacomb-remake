@@ -56,10 +56,14 @@ only when its pool is empty.
 | WASD (editor) | Pan the level canvas |
 | Up / Down / Left / Right (designer) | Change the selected palette colour |
 | Name row (designer) | Focus the name field for typing |
-| Mouse left / right (designer canvas) | Paint the selected colour / erase a pixel |
+| Mouse left / right (designer canvas) | Paint the selected colour / erase a pixel in the current frame |
+| Mouse click (designer frames) | Select a frame to edit; `+` duplicates the last frame, `x` removes the selected frame |
+| Mouse click (designer speed) | Change animation speed from 1 (1 s/frame) to 8 (30 Hz) |
 | Mouse click (designer templates) | Copy an original game monster or a saved monster into a new work-in-progress monster |
-| IMAGE button (designer) | Open a native file dialog and import an image |
-| Drop an image file (designer) | Import it directly into the 16x16 canvas |
+| Mouse click (designer options) | Toggle Original/Watabou auto-add or lower/raise severity |
+| DELETE row (designer) | Delete the selected saved monster; original game monsters are read-only |
+| IMAGE button (designer) | Open a native file dialog and import an image or spritesheet |
+| Drop an image file (designer) | Import it directly into the currently selected 64x64 frame |
 | Enter (designer) | Save the current monster |
 | Esc (designer) | Return to the main menu |
 | Esc (editor / playtest) | Close the editor / return from a test run |
@@ -113,28 +117,69 @@ in the editor and while playtesting, while their gameplay behaviour comes from
 the selected base monster. Esc returns from a test run to the editor,
 and Esc in the editor returns to this menu.
 
-Select MONSTER on the main menu to open the pixel-art designer. It shows a 16x16
-canvas with a checkerboard for transparent pixels, a 17-swatch palette (X/eraser
-plus the full 16-colour EGA set), a live preview, and a template grid that lists
-the eight original game monsters first, followed by saved monsters. Buttons cover
-NAME, BEHAVIOR, SAVE, CLEAR, LOAD, IMAGE and BACK. Left-click paints, right-click
-erases, and the eraser can also be selected from the palette.
+Select MONSTER on the main menu to open the pixel-art designer. It shows a 64x64
+canvas drawn with 4-pixel design cells, so it has sixteen times the detail of the
+original 16x16 editor while keeping the same on-screen size. A grid line marks every
+eighth cell, transparent pixels show a checkerboard, and a 17-swatch palette
+offers X/eraser plus the full 16-colour EGA set. A live preview plays the whole
+animation, and a template grid lists the eight original game monsters first,
+followed by one slot per saved monster, regardless of its frame count. The
+controls are compact raised buttons with only their value printed inside: the
+name field spans the top, the behavior selector and DELETE share the next row,
+and SAVE / CLEAR / LOAD / IMAGE / BACK form one tight row near the bottom. SAVE,
+LOAD and IMAGE are green, CLEAR and DELETE are red, and the pointer lights up the
+button it is over. Left-click paints, right-click erases, and the eraser can also
+be selected from the palette.
+
+The FRAMES strip below the canvas can hold up to eight frames. Click a thumbnail
+to make it the frame you paint; clicking `+` duplicates the last frame and `x`
+removes the selected one (at least one frame always remains). The SPEED arrow
+buttons set a 1..8 rank: 1 holds each frame for a full second for slow animation,
+while 8 switches at the original game's 30 Hz. Duplicating first makes it
+easy to draw a walk cycle by moving a limb or changing a colour one frame at a
+time. Importing an image writes into the selected frame (and the following
+frames for a spritesheet), adding frames as needed while preserving the rest of
+the monster. Saved monsters animate with this timing in the level editor and
+during play; the original monsters keep their four-direction, four-stage walk art.
+
+The two checkboxes under the canvas control where the saved monster appears:
+ORIGINAL adds it automatically to bundled original levels, and WATABOU adds it
+to levels drawn from the Watabou pool. Both may be checked. Spawns are injected
+into the freshly loaded in-memory level, so the shipped JSON assets are never
+rewritten. The `SEVERITY < >` control next to them sets a 1..5 rank: higher
+severity means more contact damage, faster movement, a larger collision
+footprint, a larger rendered sprite, and more injected spawns. These settings
+are stored in the monster's JSON file alongside its artwork and behaviour.
+
 Click NAME and type to rename the monster (Enter saves), click BEHAVIOR to cycle
 through the eight original monster kinds that supply its speed, damage, shooting
 and footprint, and click LOAD to cycle through previously saved sprites. To start
 a new monster from an original game sprite or an existing saved one, click its
-thumbnail in TEMPLATES: the artwork and behaviour are copied into the canvas
-under a `*_COPY` name, while the template itself stays untouched. Larger originals
-are sampled down to the 16x16 designer canvas. IMAGE opens a native file dialog (PNG, JPEG, BMP, GIF,
-TGA, WebP and PNM); you can also drag an image file onto the window. Imported
-files are resampled to 16x16 with nearest-neighbour sampling and every pixel is
-mapped to the nearest EGA colour. Transparent pixels stay empty, and a flat,
-uniform corner colour is also treated as a background so JPEG/BMP sprites work
-without an alpha channel. SAVE writes a fresh version-1 JSON file under
+thumbnail in TEMPLATES: its animation frames (up to eight), behaviour, source
+flags and severity are copied into the canvas under a `*_COPY` name, while the
+template itself stays untouched. Larger originals are sampled down to the 64x64
+designer grid. IMAGE opens a native file dialog (PNG, JPEG, BMP, GIF, TGA, WebP
+and PNM); you can also drag an image file onto the window. Imports replace the
+currently selected frame, leaving the name, behaviour, source flags, severity,
+speed and other frames intact; a spritesheet fills that frame and the following
+ones, adding frames up to eight. Images whose width and height are both multiples
+of 64 are sliced into 64x64 cells from left to right and top to bottom; other
+images become one frame scaled to 64x64. Resampling is nearest-neighbour and
+every pixel maps to the nearest EGA colour. Transparent pixels stay empty, and a
+flat, uniform corner colour is also treated as a background so JPEG/BMP sprites
+work without an alpha channel. SAVE writes a fresh version-3 JSON file under
 `assets/custom/monsters/` and never overwrites an existing file; the new monster
 is immediately available as an editor brush and in the template grid, up to 16
-at a time. Saved monsters use the same EGA colours as the original artwork and
-keep transparent pixels empty, so the level floor shows through them.
+at a time. Older files still load: version-1 16x16 pixels expand 4x and version-2
+32x32 frames expand 2x into the current grid. They are only written as version 3
+when saved under a new name. Saved monsters use the same EGA colours as the
+original artwork and keep transparent pixels empty, so the level floor shows
+through them.
+
+Click a saved monster in TEMPLATES and then click DELETE to remove it from disk;
+the remaining saved monsters shift up and the title/editor previews refresh. The
+first eight template slots are the original game monsters and are read-only —
+selecting one and clicking DELETE reports that originals cannot be deleted.
 Pressing Esc during a run pauses the game and asks `RETURN TO MAIN MENU?`; Enter or
 Fire confirms and returns here, Esc cancels. On the main menu Esc returns to the
 splash. On the splash Esc asks `EXIT THE GAME?`; Enter or Fire closes the window,
@@ -234,14 +279,23 @@ the game plays a scripted demo; any input cancels it and returns to the title.
   `assets/custom/NAME.json` and never overwrite an existing file (`NAME_2.json`,
   `NAME_3.json`, …). Custom levels use a version-2 JSON format that stores the
   tile bounds, player start, goals, monsters and cell scale.
-- A pixel-art monster designer with a 16x16 canvas, transparent eraser, full EGA
-  palette, clear/load/save controls, image import and a live preview. The template
-  grid starts with the eight original monster sprites, followed by saved monsters;
-  clicking one creates an editable copy. Saves go to
-  `assets/custom/monsters/NAME.json` (also non-overwriting) and become editor
-  brushes automatically. A custom monster pairs the drawn 16x16 artwork with one
-  of the eight original behaviours; the editor stores the custom sprite index on
-  the spawn token so test plays and custom levels keep the artwork.
+- A pixel-art monster designer with a 64x64 canvas, transparent eraser, full EGA
+  palette, up to eight animation frames with a 1..8 speed control, clear/load/save/delete
+  controls, image/spritesheet import and an animated live preview. Imports fill
+  the selected frame (and the following frames for a spritesheet) without
+  discarding the rest of the monster. The template grid starts with the eight
+  original monster sprites (including their original walk frames), followed by
+  saved monsters; clicking one creates an editable copy. Saves go to
+  `assets/custom/monsters/NAME.json` in a version-3 format that stores every
+  frame and the playback speed (also non-overwriting); legacy version-1 and
+  version-2 files load upscaled. Saved monsters become editor brushes
+  automatically and cycle their frames during play; selecting a saved thumbnail
+  and clicking DELETE removes that file, while the original game monsters remain
+  read-only. A custom monster pairs the drawn frames with one of the eight
+  original behaviours; the editor stores the custom sprite index on the spawn
+  token so test plays and custom levels keep the artwork. Original and Watabou
+  checkboxes auto-add the monster to levels from those sources, and a 1..5
+  severity raises its damage, speed, footprint, sprite size and spawn count.
 
 ## Project layout
 
@@ -250,7 +304,7 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 | `src/level.rs` | Original JSON grid loader, Watabou scaling/rasterisation, tile predicates, goal/monster parsing, editor JSON and custom-level files |
 | `src/game.rs` | Simulation, progression, title/config screens, level-editor and monster-designer state |
 | `src/audio.rs` | `sounds.json` loader and PC-speaker mixer (`cpal`) |
-| `src/custom_monster.rs` | Custom monster data model, EGA palette, version-1 JSON and non-overwriting saves |
+| `src/custom_monster.rs` | Custom monster frames, EGA palette, version-3 JSON with legacy loading and non-overwriting saves |
 | `src/render.rs` | Virtual-resolution quad builder, screen drawing, editor panel and monster designer |
 | `src/art.rs` | Procedural EGA tiles, sprites and font atlas |
 | `src/player_art.rs` | Original player sprite frames lifted from `CATACOMB.EXE` |
@@ -265,7 +319,7 @@ the game plays a scripted demo; any input cancels it and returns to the title.
 | `assets/audio/` | `sounds.json` with the 18 decoded PC-speaker effects |
 | `assets/watabou/` | 500+ unique `dungeon_<seed>.json` files plus a geometry-hash manifest |
 | `assets/custom/` | Runtime home for editor saves (created on first save) |
-| `assets/custom/monsters/` | Runtime home for saved 16x16 designer monsters (created on first save) |
+| `assets/custom/monsters/` | Runtime home for saved 64x64 animated designer monsters (created on first save) |
 | `build.rs` | Embeds both JSON asset sets into the binary at compile time |
 | `tools/` | Python analysis helpers for the original level data |
 

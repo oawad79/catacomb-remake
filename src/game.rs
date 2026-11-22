@@ -60,6 +60,10 @@ const BIG_SHOT_SPEED: f32 = 19.0;
 /// small enemies or two larger ones before disappearing.
 const BIG_SHOT_PIERCE: f32 = 5.0;
 const BOLT_INTERVAL: f32 = 0.08;
+/// At most this many custom monsters are injected into one source level, and
+/// at most this many distinct designs contribute to it.
+const MAX_AUTO_MONSTERS: usize = 8;
+const MAX_AUTO_KINDS: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Input
@@ -212,10 +216,12 @@ pub const EDITOR_PALETTE_COLS: usize = 6;
 pub const EDITOR_BUTTON_Y: f32 = 244.0;
 pub const EDITOR_BUTTON_STEP: f32 = 24.0;
 
-/// Monster designer layout. Shared by rendering and click hit-tests.
-pub const DESIGNER_CANVAS_X: f32 = 16.0;
-pub const DESIGNER_CANVAS_Y: f32 = 52.0;
-pub const DESIGNER_PIXEL: f32 = 18.0;
+/// Monster designer layout. Shared by rendering and click hit-tests. The 64x64
+/// canvas uses 4px cells, so it keeps the old 256px footprint at four times the
+/// detail of the original 16x16 designer.
+pub const DESIGNER_CANVAS_X: f32 = 32.0;
+pub const DESIGNER_CANVAS_Y: f32 = 44.0;
+pub const DESIGNER_PIXEL: f32 = 4.0;
 pub const DESIGNER_PANEL_X: f32 = 320.0;
 pub const DESIGNER_PANEL_W: f32 = 304.0;
 pub const DESIGNER_PALETTE_X: f32 = 336.0;
@@ -231,8 +237,40 @@ pub const DESIGNER_TEMPLATE_CELL: f32 = 12.0;
 pub const DESIGNER_TEMPLATE_GAP: f32 = 2.0;
 pub const DESIGNER_TEMPLATE_COLS: usize = 8;
 pub const DESIGNER_TEMPLATE_ROWS: usize = 3;
-pub const DESIGNER_BUTTON_Y: f32 = 272.0;
-pub const DESIGNER_BUTTON_STEP: f32 = 21.0;
+/// Compact button geometry. Every designer control draws only its own text;
+/// there are no separate captions above or beside the buttons.
+pub const DESIGNER_ACTION_MARGIN: f32 = 8.0;
+pub const DESIGNER_ACTION_H: f32 = 20.0;
+pub const DESIGNER_ACTION_GAP: f32 = 4.0;
+pub const DESIGNER_ACTION_W: f32 = 54.0;
+pub const DESIGNER_ACTION_ROW_Y: f32 = 272.0;
+pub const DESIGNER_FIELD_Y: f32 = 28.0;
+pub const DESIGNER_SELECTOR_Y: f32 = 54.0;
+pub const DESIGNER_SELECTOR_W: f32 = 194.0;
+pub const DESIGNER_DELETE_W: f32 = 90.0;
+pub const DESIGNER_SMALL_BUTTON: f32 = 18.0;
+/// Animation thumbnails and add/remove buttons sit between canvas and options.
+pub const DESIGNER_FRAME_X: f32 = 32.0;
+pub const DESIGNER_FRAME_Y: f32 = 312.0;
+pub const DESIGNER_FRAME_CELL: f32 = 24.0;
+pub const DESIGNER_FRAME_GAP: f32 = 4.0;
+pub const DESIGNER_FRAME_ADD_X: f32 = 260.0;
+pub const DESIGNER_FRAME_DEL_X: f32 = 280.0;
+pub const DESIGNER_FRAME_BUTTON_W: f32 = 20.0;
+/// Animation speed arrows sit in the narrow strip before the live preview.
+pub const DESIGNER_SPEED_X: f32 = 480.0;
+pub const DESIGNER_SPEED_Y: f32 = 118.0;
+pub const DESIGNER_SPEED_LESS_Y: f32 = 134.0;
+pub const DESIGNER_SPEED_LESS_X: f32 = 480.0;
+pub const DESIGNER_SPEED_MORE_X: f32 = 512.0;
+/// Source/severity controls sit in the free strip under the canvas.
+pub const DESIGNER_OPTION_X: f32 = 16.0;
+pub const DESIGNER_OPTION_Y: f32 = 348.0;
+pub const DESIGNER_OPTION_H: f32 = 18.0;
+pub const DESIGNER_CHECKBOX_STEP: f32 = 80.0;
+pub const DESIGNER_SEVERITY_X: f32 = 176.0;
+pub const DESIGNER_SEVERITY_LESS_X: f32 = 232.0;
+pub const DESIGNER_SEVERITY_MORE_X: f32 = 272.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditorSource {
@@ -257,11 +295,24 @@ pub enum EditorRow {
 pub enum DesignerAction {
     Name,
     Base,
+    Delete,
+    FrameAdd,
+    FrameDel,
     Save,
     Clear,
     Load,
     Image,
     Back,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DesignerOption {
+    Original,
+    Watabou,
+    SeverityLess,
+    SeverityMore,
+    SpeedLess,
+    SpeedMore,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -420,6 +471,35 @@ pub fn designer_canvas_at(x: f32, y: f32) -> Option<(usize, usize)> {
     Some((px, py))
 }
 
+/// Animation thumbnail under a virtual position.
+pub fn designer_frame_thumb_at(x: f32, y: f32, count: usize) -> Option<usize> {
+    let stride = DESIGNER_FRAME_CELL + DESIGNER_FRAME_GAP;
+    let local_x = x - DESIGNER_FRAME_X;
+    let local_y = y - DESIGNER_FRAME_Y;
+    if local_x < 0.0 || local_y < 0.0 || local_y > DESIGNER_FRAME_CELL {
+        return None;
+    }
+    let index = (local_x / stride) as usize;
+    if index >= count || index >= custom_monster::MAX_FRAMES {
+        return None;
+    }
+    (local_x % stride <= DESIGNER_FRAME_CELL).then_some(index)
+}
+
+/// Add/remove-frame buttons beneath the drawing canvas.
+pub fn designer_frame_action_at(x: f32, y: f32) -> Option<DesignerAction> {
+    if y < DESIGNER_FRAME_Y || y > DESIGNER_FRAME_Y + DESIGNER_FRAME_CELL {
+        return None;
+    }
+    if x >= DESIGNER_FRAME_ADD_X && x < DESIGNER_FRAME_ADD_X + DESIGNER_FRAME_BUTTON_W {
+        return Some(DesignerAction::FrameAdd);
+    }
+    if x >= DESIGNER_FRAME_DEL_X && x < DESIGNER_FRAME_DEL_X + DESIGNER_FRAME_BUTTON_W {
+        return Some(DesignerAction::FrameDel);
+    }
+    None
+}
+
 /// Designer palette swatch under a virtual position. `-1` is the eraser.
 pub fn designer_palette_at(x: f32, y: f32) -> Option<i8> {
     let stride = DESIGNER_PALETTE_CELL + DESIGNER_PALETTE_GAP;
@@ -450,6 +530,63 @@ pub fn designer_template_cell(index: usize) -> (f32, f32) {
     )
 }
 
+/// Rectangle of one compact designer control, shared by rendering and clicks.
+pub fn designer_action_rect(action: DesignerAction) -> (f32, f32, f32, f32) {
+    let x = DESIGNER_PANEL_X + DESIGNER_ACTION_MARGIN;
+    match action {
+        DesignerAction::Name => (
+            x,
+            DESIGNER_FIELD_Y,
+            DESIGNER_PANEL_W - DESIGNER_ACTION_MARGIN * 2.0,
+            DESIGNER_ACTION_H,
+        ),
+        DesignerAction::Base => (
+            x,
+            DESIGNER_SELECTOR_Y,
+            DESIGNER_SELECTOR_W,
+            DESIGNER_ACTION_H,
+        ),
+        DesignerAction::Delete => (
+            x + DESIGNER_SELECTOR_W + DESIGNER_ACTION_GAP,
+            DESIGNER_SELECTOR_Y,
+            DESIGNER_DELETE_W,
+            DESIGNER_ACTION_H,
+        ),
+        DesignerAction::FrameAdd => (
+            DESIGNER_FRAME_ADD_X,
+            DESIGNER_FRAME_Y,
+            DESIGNER_FRAME_BUTTON_W,
+            DESIGNER_FRAME_CELL,
+        ),
+        DesignerAction::FrameDel => (
+            DESIGNER_FRAME_DEL_X,
+            DESIGNER_FRAME_Y,
+            DESIGNER_FRAME_BUTTON_W,
+            DESIGNER_FRAME_CELL,
+        ),
+        DesignerAction::Save
+        | DesignerAction::Clear
+        | DesignerAction::Load
+        | DesignerAction::Image
+        | DesignerAction::Back => {
+            let slot = match action {
+                DesignerAction::Save => 0,
+                DesignerAction::Clear => 1,
+                DesignerAction::Load => 2,
+                DesignerAction::Image => 3,
+                DesignerAction::Back => 4,
+                _ => unreachable!(),
+            };
+            (
+                x + slot as f32 * (DESIGNER_ACTION_W + DESIGNER_ACTION_GAP),
+                DESIGNER_ACTION_ROW_Y,
+                DESIGNER_ACTION_W,
+                DESIGNER_ACTION_H,
+            )
+        }
+    }
+}
+
 /// Number of designer thumbnails: originals first, then saved monsters.
 pub fn designer_template_count(custom_count: usize) -> usize {
     BUILTIN_MONSTER_COUNT + custom_count.min(custom_monster::MAX)
@@ -477,30 +614,49 @@ pub fn designer_template_at(x: f32, y: f32, count: usize) -> Option<usize> {
 
 /// Designer action button under a virtual position.
 pub fn designer_action_at(x: f32, y: f32) -> Option<DesignerAction> {
-    if x < DESIGNER_PANEL_X || x >= VIRTUAL_W {
-        return None;
-    }
-    const TOP_ROWS: [DesignerAction; 2] = [DesignerAction::Name, DesignerAction::Base];
-    const BUTTONS: [DesignerAction; 5] = [
+    const ACTIONS: [DesignerAction; 8] = [
+        DesignerAction::Name,
+        DesignerAction::Base,
+        DesignerAction::Delete,
         DesignerAction::Save,
         DesignerAction::Clear,
         DesignerAction::Load,
         DesignerAction::Image,
         DesignerAction::Back,
     ];
-    // Name/base sit above the shared button stack; give them the same row
-    // height so the hit areas line up with the renderer.
-    for (i, action) in TOP_ROWS.iter().enumerate() {
-        let ry = 32.0 + i as f32 * 24.0;
-        if y >= ry - 4.0 && y <= ry + 18.0 {
-            return Some(*action);
+    ACTIONS.into_iter().find(|action| {
+        let (bx, by, w, h) = designer_action_rect(*action);
+        x >= bx && x < bx + w && y >= by && y < by + h
+    })
+}
+
+/// Source checkboxes, severity arrows and animation-speed arrows.
+pub fn designer_option_at(x: f32, y: f32) -> Option<DesignerOption> {
+    if y >= DESIGNER_SPEED_LESS_Y && y < DESIGNER_SPEED_LESS_Y + DESIGNER_OPTION_H {
+        if x >= DESIGNER_SPEED_LESS_X && x < DESIGNER_SPEED_LESS_X + DESIGNER_SMALL_BUTTON {
+            return Some(DesignerOption::SpeedLess);
         }
+        if x >= DESIGNER_SPEED_MORE_X && x < DESIGNER_SPEED_MORE_X + DESIGNER_SMALL_BUTTON {
+            return Some(DesignerOption::SpeedMore);
+        }
+        return None;
     }
-    for (i, action) in BUTTONS.iter().enumerate() {
-        let ry = DESIGNER_BUTTON_Y + i as f32 * DESIGNER_BUTTON_STEP;
-        if y >= ry - 4.0 && y <= ry + 18.0 {
-            return Some(*action);
-        }
+    if y < DESIGNER_OPTION_Y || y >= DESIGNER_OPTION_Y + DESIGNER_OPTION_H {
+        return None;
+    }
+    let original = DESIGNER_OPTION_X;
+    let watabou = original + DESIGNER_CHECKBOX_STEP;
+    if x >= original && x < original + 72.0 {
+        return Some(DesignerOption::Original);
+    }
+    if x >= watabou && x < watabou + 72.0 {
+        return Some(DesignerOption::Watabou);
+    }
+    if x >= DESIGNER_SEVERITY_LESS_X && x < DESIGNER_SEVERITY_LESS_X + DESIGNER_SMALL_BUTTON {
+        return Some(DesignerOption::SeverityLess);
+    }
+    if x >= DESIGNER_SEVERITY_MORE_X && x < DESIGNER_SEVERITY_MORE_X + DESIGNER_SMALL_BUTTON {
+        return Some(DesignerOption::SeverityMore);
     }
     None
 }
@@ -665,10 +821,21 @@ pub struct MonsterDesignerState {
     pub color: i8,
     pub name_focus: bool,
     pub hover: Option<(usize, usize)>,
+    /// Command button under the pointer, used by the renderer for hover styling.
+    pub button_hover: Option<DesignerAction>,
+    /// Small plus/minus control under the pointer.
+    pub option_hover: Option<DesignerOption>,
     /// `LOAD` button cursor into saved custom monsters.
     pub load_index: usize,
     /// Highlighted thumbnail in the combined original + saved template grid.
     pub template_index: usize,
+    /// Frame currently being edited in the canvas.
+    pub frame_index: usize,
+    /// Clock used only to animate the live preview.
+    pub preview_time: f32,
+    /// Exact backing file of the selected saved template. Keeping the path (not
+    /// just its index) makes DELETE safe if the file list changes elsewhere.
+    pub selected_path: Option<PathBuf>,
     /// Set by the IMAGE button; the front end opens a native file dialog.
     pub import_requested: bool,
     pub message: String,
@@ -681,8 +848,13 @@ impl MonsterDesignerState {
             color: 14,
             name_focus: true,
             hover: None,
+            button_hover: None,
+            option_hover: None,
             load_index: 0,
             template_index: 0,
+            frame_index: 0,
+            preview_time: 0.0,
+            selected_path: None,
             import_requested: false,
             message: "PICK A TEMPLATE OR DRAW".to_string(),
         }
@@ -766,6 +938,8 @@ pub struct Monster {
     pub kind: u8,
     /// Index into `Game::custom_monsters`, or `None` for original artwork.
     pub custom: Option<u8>,
+    /// 1..=5 designer severity; original monsters are always severity 1.
+    pub severity: u8,
     pub hp: i32,
     pub max_hp: i32,
     pub damage: f32,
@@ -781,6 +955,8 @@ pub struct Monster {
     /// Sprite animation stage. The original `walk()` toggles only these two
     /// walking frames (`stage ^= 1`) when the monster advances a whole tile.
     pub stage: u32,
+    /// Clock for custom-art animation frames; original art uses `stage` instead.
+    pub frame_time: f32,
     /// Accumulates elapsed time until the next one-tile step, the continuous
     /// equivalent of the original's `rndt() < speed` check each logic frame.
     pub step_acc: f32,
@@ -802,11 +978,13 @@ pub struct Monster {
 impl Monster {
     #[cfg(test)]
     fn new(kind: u8, x: f32, y: f32) -> Monster {
-        Self::with_custom(kind, x, y, None)
+        Self::with_custom(kind, x, y, None, custom_monster::MIN_SEVERITY)
     }
 
-    /// Same behaviour as `new`, but with a player-drawn sprite attached.
-    fn with_custom(kind: u8, x: f32, y: f32, custom: Option<u8>) -> Monster {
+    /// Same behaviour as `new`, but with a player-drawn sprite and its
+    /// designer severity attached. Severity scales damage, movement and body
+    /// size while the underlying original behaviour is kept intact.
+    fn with_custom(kind: u8, x: f32, y: f32, custom: Option<u8>, severity: u8) -> Monster {
         // (hit points, action probability / 256, contact damage, points)
         let (hp, prob, damage, score) = match kind {
             0 => (1, 75, 1.0, 50),
@@ -818,8 +996,13 @@ impl Monster {
             6 | 7 => (255, 10, 0.0, 0),
             _ => (1, 75, 1.0, 50),
         };
-        let size = crate::level::MonsterSpawn::size(kind);
-        let speed = prob as f32 / 256.0 * SOURCE_HZ * MOVE_SCALE;
+        let severity = custom_monster::clamp_severity(severity);
+        let size = monster_footprint(kind, severity);
+        // 1, 1.5, 2, 2.5, 3 times the original contact damage; turrets stay
+        // harmless to touch because they only shoot.
+        let damage = damage * (1.0 + (severity as f32 - 1.0) * 0.5);
+        let speed =
+            prob as f32 / 256.0 * SOURCE_HZ * MOVE_SCALE * (1.0 + (severity as f32 - 1.0) * 0.12);
         // The source fires from `gargthink`/`dragonthink` about every 0.35s /
         // 0.65s once the speed probability is included; keep that pressure.
         let shoot_cd = match kind {
@@ -833,6 +1016,7 @@ impl Monster {
             y,
             kind,
             custom,
+            severity,
             hp,
             max_hp: hp,
             damage,
@@ -842,6 +1026,7 @@ impl Monster {
             hit_radius: (size as f32 * 0.5 - 0.05).max(0.35),
             dir: 0,
             stage: 0,
+            frame_time: 0.0,
             step_acc: 0.0,
             active: false,
             roam_dir: ((x as u32).wrapping_mul(3) ^ (y as u32).wrapping_mul(5) ^ kind as u32) & 3,
@@ -1087,8 +1272,51 @@ fn dir_step(dir: u32) -> (i32, i32) {
     }
 }
 
+/// Footprint of a custom monster after its designer severity is applied.
+/// Severity 1 uses the original behaviour's size; 3 and 5 add one more tile.
+pub fn monster_footprint(kind: u8, severity: u8) -> i32 {
+    let severity = custom_monster::clamp_severity(severity);
+    MonsterSpawn::size(kind) + ((severity as i32 - 1) / 2)
+}
+
 fn monster_radius(size: i32) -> f32 {
     (size as f32 * 0.5 - 0.05).max(0.3)
+}
+
+fn mark_footprint(occupied: &mut [bool], cx: i32, cy: i32, size: i32) {
+    let half = size / 2;
+    let left = cx - half;
+    let top = cy - half;
+    for y in top..top + size {
+        for x in left..left + size {
+            if x >= 0 && y >= 0 && (x as usize) < MAP_W && (y as usize) < MAP_H {
+                occupied[y as usize * MAP_W + x as usize] = true;
+            }
+        }
+    }
+}
+
+fn footprint_clear_tiles(level: &Level, occupied: &[bool], cx: i32, cy: i32, size: i32) -> usize {
+    let half = size / 2;
+    let left = cx - half;
+    let top = cy - half;
+    let mut clear = 0;
+    for y in top..top + size {
+        for x in left..left + size {
+            if x < 0 || y < 0 || (x as usize) >= MAP_W || (y as usize) >= MAP_H {
+                continue;
+            }
+            let idx = y as usize * MAP_W + x as usize;
+            if !occupied[idx] && !Level::is_solid_tile(level.tiles[idx]) {
+                clear += 1;
+            }
+        }
+    }
+    clear
+}
+
+fn footprint_clear(level: &Level, occupied: &[bool], cx: i32, cy: i32, size: i32) -> bool {
+    footprint_clear_tiles(level, occupied, cx, cy, size) == (size * size) as usize
 }
 
 /// Can this monster take one whole character step? The original `walk()`
@@ -1314,15 +1542,166 @@ impl Game {
         g
     }
 
+    /// Add every saved monster checked for this level source. The bundled JSON
+    /// stays untouched: spawns are injected into the freshly loaded in-memory
+    /// level, so edits and playtests see them without rewriting original assets.
+    fn inject_source_monsters(&self, level: &mut Level, source: EditorSource, index: usize) {
+        if !matches!(source, EditorSource::Original | EditorSource::Watabou) {
+            return;
+        }
+        let eligible: Vec<(usize, &CustomMonster)> = self
+            .custom_monsters
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| match source {
+                EditorSource::Original => m.original,
+                EditorSource::Watabou => m.watabou,
+                _ => false,
+            })
+            .take(MAX_AUTO_KINDS)
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+
+        let (x0, y0, x1, y1) = level.bounds;
+        let span_x = (x1 - x0 + 1).max(1) as usize;
+        let span_y = (y1 - y0 + 1).max(1) as usize;
+        let mut occupied = vec![false; MAP_W * MAP_H];
+        let (px, py) = level.player_start;
+        // Keep a small safe pocket around the player. A wider reservation used
+        // to consume every large clear area on the dense original level 9, so
+        // checked monsters silently failed to spawn there.
+        for y in (py - 2)..=(py + 2) {
+            for x in (px - 2)..=(px + 2) {
+                if x >= 0 && y >= 0 && (x as usize) < MAP_W && (y as usize) < MAP_H {
+                    occupied[y as usize * MAP_W + x as usize] = true;
+                }
+            }
+        }
+        for goal in &level.goals {
+            mark_footprint(&mut occupied, goal.x, goal.y, 1);
+        }
+        for spawn in &level.monsters {
+            let severity = spawn
+                .custom
+                .and_then(|i| self.custom_monsters.get(i as usize))
+                .map(|m| m.severity)
+                .unwrap_or(custom_monster::MIN_SEVERITY);
+            let (cx, cy) = spawn.center();
+            mark_footprint(
+                &mut occupied,
+                cx.floor() as i32,
+                cy.floor() as i32,
+                monster_footprint(spawn.kind, severity),
+            );
+        }
+
+        let source_seed = match source {
+            EditorSource::Original => 1u64,
+            EditorSource::Watabou => 2u64,
+            _ => 0u64,
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64
+            ^ index.wrapping_mul(0xBF58_476D_1CE4_E5B9) as u64
+            ^ source_seed.wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ eligible.len() as u64;
+        let mut next_pos = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+
+        let mut placed = 0;
+        for (custom_index, monster) in eligible {
+            let count = ((monster.severity as usize + 1) / 2)
+                .min(MAX_AUTO_MONSTERS - placed)
+                .max(1)
+                .min(MAX_AUTO_MONSTERS - placed);
+            for _ in 0..count {
+                let size = monster_footprint(monster.base_kind, monster.severity);
+                let mut spot = None;
+                // Fast path: a few deterministic pseudo-random samples spread
+                // designs around the level. Crowded original maps may have only
+                // a handful of large clear footprints, so fall back to a full
+                // scan instead of silently skipping the monster.
+                for _ in 0..256 {
+                    let tx = x0 + (next_pos() % span_x) as i32;
+                    let ty = y0 + (next_pos() % span_y) as i32;
+                    if footprint_clear(level, &occupied, tx, ty, size) {
+                        spot = Some((tx, ty));
+                        break;
+                    }
+                }
+                if spot.is_none() {
+                    let total = span_x.saturating_mul(span_y);
+                    if total > 0 {
+                        let start = next_pos();
+                        let mut roomiest: Option<(usize, i32, i32)> = None;
+                        for offset in 0..total {
+                            let flat = (start + offset) % total;
+                            let tx = x0 + (flat % span_x) as i32;
+                            let ty = y0 + (flat / span_x) as i32;
+                            if tx < 0 || ty < 0 || (tx as usize) >= MAP_W || (ty as usize) >= MAP_H
+                            {
+                                continue;
+                            }
+                            if footprint_clear(level, &occupied, tx, ty, size) {
+                                spot = Some((tx, ty));
+                                break;
+                            }
+                            // A severity 5 monster can be larger than every
+                            // pocket on a dense original map. Keep the roomiest
+                            // open centre so the checked design still appears
+                            // instead of being silently dropped.
+                            let center = ty as usize * MAP_W + tx as usize;
+                            if occupied[center] || Level::is_solid_tile(level.tiles[center]) {
+                                continue;
+                            }
+                            let clear = footprint_clear_tiles(level, &occupied, tx, ty, size);
+                            if roomiest.map_or(true, |(best, _, _)| clear > best) {
+                                roomiest = Some((clear, tx, ty));
+                            }
+                        }
+                        if spot.is_none() {
+                            spot = roomiest.map(|(_, tx, ty)| (tx, ty));
+                        }
+                    }
+                }
+                if let Some((tx, ty)) = spot {
+                    level.monsters.push(MonsterSpawn {
+                        x: tx,
+                        y: ty,
+                        kind: monster.base_kind,
+                        centered: true,
+                        custom: Some(custom_index as u8),
+                    });
+                    mark_footprint(&mut occupied, tx, ty, size);
+                    placed += 1;
+                }
+            }
+            if placed >= MAX_AUTO_MONSTERS {
+                break;
+            }
+        }
+    }
+
     /// Load a level's state without the "entering level" fanfare. Used by the
     /// menu so returning from a run leaves a clean, quiet title backdrop.
     fn load_level_state(&mut self, index: usize, reset_player: bool) {
         self.level_index = index.min(self.max_level_index());
-        let next = if self.watabou {
+        let mut next = if self.watabou {
             level::watabou_campaign_level(self.level_index)
         } else {
             level::load_level(self.level_index).unwrap()
         };
+        let source = if self.watabou {
+            EditorSource::Watabou
+        } else {
+            EditorSource::Original
+        };
+        self.inject_source_monsters(&mut next, source, self.level_index);
         self.apply_level(next, reset_player);
     }
 
@@ -1353,7 +1732,10 @@ impl Game {
                 let custom = m
                     .custom
                     .filter(|&i| (i as usize) < self.custom_monsters.len());
-                Monster::with_custom(m.kind, cx, cy, custom)
+                let severity = custom
+                    .map(|i| self.custom_monsters[i as usize].severity)
+                    .unwrap_or(custom_monster::MIN_SEVERITY);
+                Monster::with_custom(m.kind, cx, cy, custom, severity)
             })
             .collect();
         self.shots.clear();
@@ -1450,18 +1832,26 @@ impl Game {
     /// ORIGINAL/WATABOU; the LEVEL row picks a pool entry in WATABOU mode.
     fn adjust_title_focus(&mut self, delta: i32) {
         let direction = if delta == 0 { 1 } else { delta.signum() };
-        match self.title_focus_row() {
+        let level_changed = match self.title_focus_row() {
             TitleRow::Mode => {
                 self.watabou = !self.watabou;
                 self.clamp_title_focus();
                 self.title_choice = self.title_choice.min(self.max_level_index());
+                true
             }
             TitleRow::Level => {
                 self.title_choice = (self.title_choice as i32 + direction)
                     .rem_euclid(self.level_count().max(1) as i32)
                     as usize;
+                true
             }
-            TitleRow::Config | TitleRow::Editor | TitleRow::Monster | TitleRow::Start => {}
+            TitleRow::Config | TitleRow::Editor | TitleRow::Monster | TitleRow::Start => false,
+        };
+        // The title screen also acts as a live preview of the selected source.
+        // Reload it so a newly checked custom monster appears as soon as the
+        // player switches back to ORIGINAL, without starting a run first.
+        if level_changed {
+            self.load_level_state(self.title_choice, true);
         }
     }
 
@@ -1502,7 +1892,12 @@ impl Game {
         self.splash = false;
         self.mode = Mode::MonsterDesigner;
         self.designer.name_focus = true;
+        self.designer.button_hover = None;
+        self.designer.option_hover = None;
         self.designer.template_index = 0;
+        self.designer.frame_index = 0;
+        self.designer.preview_time = 0.0;
+        self.designer.selected_path = None;
         self.designer.import_requested = false;
         self.designer.message = "PICK A TEMPLATE OR DRAW".to_string();
     }
@@ -1510,6 +1905,12 @@ impl Game {
     pub fn close_designer(&mut self) {
         self.mode = Mode::Title;
         self.designer.name_focus = false;
+        self.designer.button_hover = None;
+        self.designer.option_hover = None;
+        // SAVING reloads the custom-monster pool, so rebuild the title backdrop
+        // here as well. Otherwise a monster checked for the current source is
+        // invisible until the player manually changes the level row.
+        self.load_level_state(self.title_choice, true);
     }
 
     /// Number of selectable editor brushes, including custom monsters.
@@ -1564,7 +1965,8 @@ impl Game {
             }
         };
         match result {
-            Ok((next, name)) => {
+            Ok((mut next, name)) => {
+                self.inject_source_monsters(&mut next, source, index);
                 let (x0, y0, x1, y1) = next.bounds;
                 self.editor.new_width = (x1 - x0 + 1).max(0) as usize;
                 self.editor.new_height = (y1 - y0 + 1).max(0) as usize;
@@ -1636,8 +2038,14 @@ impl Game {
 
     fn editor_remove_monster_at(&mut self, x: i32, y: i32) {
         self.level.monsters.retain(|m| {
-            let size = MonsterSpawn::size(m.kind) as f32;
-            let (ox, oy) = m.origin();
+            let severity = m
+                .custom
+                .and_then(|i| self.custom_monsters.get(i as usize))
+                .map(|cm| cm.severity)
+                .unwrap_or(custom_monster::MIN_SEVERITY);
+            let size = monster_footprint(m.kind, severity) as f32;
+            let (cx, cy) = m.center();
+            let (ox, oy) = (cx - size * 0.5, cy - size * 0.5);
             let (fx, fy) = (x as f32, y as f32);
             !(fx >= ox && fx < ox + size && fy >= oy && fy < oy + size)
         });
@@ -1652,8 +2060,8 @@ impl Game {
     /// Keep a centered monster brush inside the level bounds. Unlike original
     /// tokens (upper-left tile), editor brushes store the tile the sprite is
     /// centred on, so clicks near an edge need a half-footprint margin.
-    fn editor_monster_center(&self, x: i32, y: i32, kind: u8) -> (i32, i32) {
-        let margin = MonsterSpawn::size(kind) / 2;
+    fn editor_monster_center(&self, x: i32, y: i32, kind: u8, severity: u8) -> (i32, i32) {
+        let margin = monster_footprint(kind, severity) / 2;
         let (x0, y0, x1, y1) = self.level.bounds;
         let inset_x = margin.min((x1 - x0) / 2);
         let inset_y = margin.min((y1 - y0) / 2);
@@ -1666,16 +2074,24 @@ impl Game {
     fn editor_apply_brush(&mut self, x: i32, y: i32, brush: EditorBrush) {
         if let Some(kind) = brush.monster_kind() {
             self.editor_remove_monster_at(x, y);
-            let (mx, my) = self.editor_monster_center(x, y, kind);
+            let custom = brush.custom_index();
+            let severity = custom
+                .and_then(|i| self.custom_monsters.get(i as usize))
+                .map(|m| m.severity)
+                .unwrap_or(custom_monster::MIN_SEVERITY);
+            let (mx, my) = self.editor_monster_center(x, y, kind, severity);
             let monster = MonsterSpawn {
                 x: mx,
                 y: my,
                 kind,
                 centered: true,
-                custom: brush.custom_index(),
+                custom,
             };
+            let size = monster_footprint(kind, severity) as f32;
+            let base = MonsterSpawn::size(kind) as f32;
+            let extra = (size - base) * 0.5;
             let (ox, oy) = monster.origin();
-            let size = MonsterSpawn::size(kind) as f32;
+            let (ox, oy) = (ox - extra, oy - extra);
             for sy in (oy.floor() as i32)..=(oy + size - 0.001).floor() as i32 {
                 for sx in (ox.floor() as i32)..=(ox + size - 0.001).floor() as i32 {
                     self.level.set_tile(sx, sy, T_FLOOR);
@@ -1750,15 +2166,16 @@ impl Game {
     // -- monster designer ----------------------------------------------------
 
     fn designer_paint(&mut self, x: usize, y: usize, color: i8) {
-        if self.designer.monster.get(x, y) == color {
+        let frame = self.designer.frame_index;
+        if self.designer.monster.get_frame(frame, x, y) == color {
             return;
         }
-        self.designer.monster.set(x, y, color);
+        self.designer.monster.set_frame(frame, x, y, color);
         self.designer.name_focus = false;
         self.designer.message = if color == TRANSPARENT {
-            format!("ERASED {x},{y}")
+            format!("ERASED {x},{y} IN FRAME {}", frame + 1)
         } else {
-            format!("COLOR {} AT {x},{y}", color + 1)
+            format!("COLOR {} AT {x},{y} IN FRAME {}", color + 1, frame + 1)
         };
     }
 
@@ -1788,6 +2205,93 @@ impl Game {
         self.designer.color = next as i8 - 1;
     }
 
+    fn designer_toggle_option(&mut self, option: DesignerOption) {
+        let monster = &mut self.designer.monster;
+        match option {
+            DesignerOption::Original => {
+                monster.original = !monster.original;
+                self.designer.message = if monster.original {
+                    "ADDS TO ORIGINAL LEVELS".to_string()
+                } else {
+                    "REMOVED FROM ORIGINAL LEVELS".to_string()
+                };
+            }
+            DesignerOption::Watabou => {
+                monster.watabou = !monster.watabou;
+                self.designer.message = if monster.watabou {
+                    "ADDS TO WATABOU LEVELS".to_string()
+                } else {
+                    "REMOVED FROM WATABOU LEVELS".to_string()
+                };
+            }
+            DesignerOption::SeverityLess
+            | DesignerOption::SeverityMore
+            | DesignerOption::SpeedLess
+            | DesignerOption::SpeedMore => {}
+        }
+    }
+
+    fn designer_adjust_speed(&mut self, delta: i16) {
+        let next = self.designer.monster.frame_speed as i16 + delta;
+        let next = next.clamp(
+            custom_monster::MIN_FRAME_SPEED as i16,
+            custom_monster::MAX_FRAME_SPEED as i16,
+        ) as u8;
+        self.designer.monster.frame_speed = custom_monster::clamp_frame_speed(next);
+        self.designer.message = format!("ANIM SPEED {}", self.designer.monster.frame_speed);
+    }
+
+    fn designer_select_frame(&mut self, frame: usize) {
+        let count = self.designer.monster.frame_count();
+        self.designer.frame_index = frame.min(count - 1);
+        self.designer.preview_time = 0.0;
+        self.designer.name_focus = false;
+        self.designer.message = format!("FRAME {} / {}", self.designer.frame_index + 1, count);
+    }
+
+    fn designer_add_frame(&mut self) {
+        if self.designer.monster.add_frame() {
+            self.designer.frame_index = self.designer.monster.frame_count() - 1;
+            self.designer.preview_time = 0.0;
+            self.designer.message = format!(
+                "FRAME {} / {} ADDED",
+                self.designer.frame_index + 1,
+                self.designer.monster.frame_count()
+            );
+        } else {
+            self.designer.message = format!("MAX {} FRAMES", custom_monster::MAX_FRAMES);
+        }
+    }
+
+    fn designer_delete_frame(&mut self) {
+        let count = self.designer.monster.frame_count();
+        if count <= 1 {
+            self.designer.message = "KEEP AT LEAST ONE FRAME".to_string();
+            return;
+        }
+        let next = self
+            .designer
+            .monster
+            .delete_frame(self.designer.frame_index);
+        self.designer.frame_index = next;
+        self.designer.preview_time = 0.0;
+        self.designer.message = format!("FRAME REMOVED / {} LEFT", count - 1);
+    }
+
+    fn designer_adjust_severity(&mut self, delta: i16) {
+        let next = self.designer.monster.severity as i16 + delta;
+        let next = next.clamp(
+            custom_monster::MIN_SEVERITY as i16,
+            custom_monster::MAX_SEVERITY as i16,
+        ) as u8;
+        self.designer.monster.severity = custom_monster::clamp_severity(next);
+        self.designer.message = format!(
+            "SEVERITY {} / {}",
+            self.designer.monster.severity,
+            custom_monster::MAX_SEVERITY
+        );
+    }
+
     fn designer_save(&mut self) {
         if self.designer.monster.name.trim().is_empty() {
             self.designer.monster.name = "MONSTER".to_string();
@@ -1803,24 +2307,99 @@ impl Game {
                     .and_then(|s| s.to_str())
                     .unwrap_or("MONSTER")
                     .to_string();
-                self.custom_monsters = custom_monster::load_custom_monsters();
-                let custom_index = self.custom_monsters.len().saturating_sub(1);
+                let entries = custom_monster::custom_monster_entries();
+                self.custom_monsters = entries.iter().map(|(_, monster)| monster.clone()).collect();
+                // A non-overwriting name can sort before older files, so find
+                // the new file by path instead of assuming it is last.
+                let custom_index = entries
+                    .iter()
+                    .position(|(entry_path, _)| entry_path == &path)
+                    .unwrap_or_else(|| self.custom_monsters.len().saturating_sub(1));
                 self.designer.load_index = custom_index;
                 self.designer.template_index = BUILTIN_MONSTER_COUNT + custom_index;
+                self.designer.selected_path = Some(path);
+                self.designer.frame_index = self
+                    .designer
+                    .frame_index
+                    .min(self.designer.monster.frame_count() - 1);
                 self.designer.name_focus = false;
-                self.designer.message = format!("SAVED {stem}");
+                self.designer.message = format!(
+                    "SAVED {stem} / {} FRAME{}",
+                    self.designer.monster.frame_count(),
+                    if self.designer.monster.frame_count() == 1 {
+                        ""
+                    } else {
+                        "S"
+                    }
+                );
             }
             Err(e) => self.designer.message = e.to_uppercase(),
         }
     }
 
     fn designer_clear(&mut self) {
+        let frame = self.designer.frame_index;
         for y in 0..MONSTER_GRID {
             for x in 0..MONSTER_GRID {
-                self.designer.monster.set(x, y, TRANSPARENT);
+                self.designer.monster.set_frame(frame, x, y, TRANSPARENT);
             }
         }
-        self.designer.message = "CANVAS CLEARED".to_string();
+        self.designer.message = format!("FRAME {} CLEARED", frame + 1);
+    }
+
+    /// Remove the saved monster currently selected in TEMPLATES. Template slots
+    /// below [`BUILTIN_MONSTER_COUNT`] are the eight shipped game monsters and
+    /// are deliberately refused: they exist in the executable, not as files.
+    fn designer_delete(&mut self) {
+        if self.designer.template_index < BUILTIN_MONSTER_COUNT {
+            self.designer.message = "ORIGINAL MONSTERS CANNOT BE DELETED".to_string();
+            return;
+        }
+        let Some(path) = self.designer.selected_path.clone() else {
+            self.designer.message = "NO SAVED MONSTER SELECTED".to_string();
+            return;
+        };
+        // Remember where this file used to sit so the next thumbnail stays in
+        // the same place after the list shifts. The delete itself uses the
+        // exact path, never this index.
+        let entries_before = custom_monster::custom_monster_entries();
+        let old_index = entries_before
+            .iter()
+            .position(|(entry_path, _)| entry_path == &path)
+            .or_else(|| {
+                self.designer
+                    .template_index
+                    .checked_sub(BUILTIN_MONSTER_COUNT)
+            });
+        match custom_monster::delete_custom_monster_path(&path) {
+            Ok(name) => {
+                let entries_after = custom_monster::custom_monster_entries();
+                self.custom_monsters = entries_after
+                    .iter()
+                    .map(|(_, monster)| monster.clone())
+                    .collect();
+                if entries_after.is_empty() {
+                    self.designer.load_index = 0;
+                    self.designer.template_index = 0;
+                    self.designer.selected_path = None;
+                } else {
+                    let next = old_index.unwrap_or(0).min(entries_after.len() - 1);
+                    self.designer.load_index = next;
+                    self.designer.template_index = BUILTIN_MONSTER_COUNT + next;
+                    self.designer.selected_path = Some(entries_after[next].0.clone());
+                }
+                self.designer.frame_index = self
+                    .designer
+                    .frame_index
+                    .min(self.designer.monster.frame_count() - 1);
+                self.designer.preview_time = 0.0;
+                self.designer.message = format!("DELETED {name}");
+                // A deleted monster may have been auto-added to the current
+                // backdrop; rebuild it without touching bundled level assets.
+                self.load_level_state(self.title_choice, true);
+            }
+            Err(e) => self.designer.message = e.to_uppercase(),
+        }
     }
 
     fn designer_load(&mut self) {
@@ -1828,12 +2407,27 @@ impl Game {
             self.designer.message = "NO SAVED MONSTERS".to_string();
             return;
         }
-        let index = self.designer.load_index % self.custom_monsters.len();
-        let loaded = self.custom_monsters[index].clone();
+        let entries = custom_monster::custom_monster_entries();
+        if entries.is_empty() {
+            self.custom_monsters.clear();
+            self.designer.message = "NO SAVED MONSTERS".to_string();
+            return;
+        }
+        let index = self.designer.load_index % entries.len();
+        let (path, loaded) = entries[index].clone();
+        self.custom_monsters = entries.into_iter().map(|(_, m)| m).collect();
         self.designer.load_index = (index + 1) % self.custom_monsters.len();
         self.designer.template_index = BUILTIN_MONSTER_COUNT + index;
+        self.designer.selected_path = Some(path);
+        self.designer.frame_index = 0;
+        self.designer.preview_time = 0.0;
         self.designer.name_focus = false;
-        self.designer.message = format!("LOADED {}", loaded.name);
+        self.designer.message = format!(
+            "LOADED {} / {} FRAME{}",
+            loaded.name,
+            loaded.frame_count(),
+            if loaded.frame_count() == 1 { "" } else { "S" }
+        );
         self.designer.monster = loaded;
     }
 
@@ -1859,19 +2453,36 @@ impl Game {
         monster.name = format!("{short_name}{suffix}");
         self.designer.monster = monster;
         if index >= BUILTIN_MONSTER_COUNT {
-            self.designer.load_index = index - BUILTIN_MONSTER_COUNT;
+            let custom_index = index - BUILTIN_MONSTER_COUNT;
+            self.designer.load_index = custom_index;
+            self.designer.selected_path = custom_monster::custom_monster_path(custom_index);
+        } else {
+            self.designer.selected_path = None;
         }
         self.designer.template_index = index;
+        self.designer.frame_index = 0;
+        self.designer.preview_time = 0.0;
         self.designer.name_focus = false;
         self.designer.message = format!("COPIED {}", source.name);
     }
 
     fn designer_import_image(&mut self, path: &Path) {
-        match custom_monster::monster_from_image(path) {
-            Ok(monster) => {
-                self.designer.message = format!("IMPORTED {}", monster.name);
-                self.designer.monster = monster;
+        match custom_monster::frames_from_image(path) {
+            Ok(frames) => {
+                let start = self
+                    .designer
+                    .frame_index
+                    .min(self.designer.monster.frame_count() - 1);
+                let count = self.designer.monster.import_frames(start, &frames);
+                self.designer.frame_index = start;
+                self.designer.preview_time = 0.0;
                 self.designer.name_focus = false;
+                self.designer.message = format!(
+                    "IMPORTED {} FRAME{} AT FRAME {}",
+                    count,
+                    if count == 1 { "" } else { "S" },
+                    start + 1
+                );
             }
             Err(e) => self.designer.message = e.to_uppercase(),
         }
@@ -1888,8 +2499,11 @@ impl Game {
                 self.designer.monster.base_kind = kind as u8;
                 self.designer.message = format!("BEHAVIOR {}", monster_behavior_name(kind as u8));
             }
+            DesignerAction::FrameAdd => self.designer_add_frame(),
+            DesignerAction::FrameDel => self.designer_delete_frame(),
             DesignerAction::Save => self.designer_save(),
             DesignerAction::Clear => self.designer_clear(),
+            DesignerAction::Delete => self.designer_delete(),
             DesignerAction::Load => self.designer_load(),
             DesignerAction::Image => {
                 self.designer.import_requested = true;
@@ -1897,6 +2511,12 @@ impl Game {
             }
             DesignerAction::Back => self.close_designer(),
         }
+    }
+
+    /// Advance only the designer's preview clock; the real simulation advances
+    /// each monster's own frame clock in `update_monsters`.
+    fn designer_tick(&mut self, dt: f32) {
+        self.designer.preview_time += dt;
     }
 
     fn designer_update(&mut self, input: &Input) {
@@ -1921,8 +2541,13 @@ impl Game {
 
         let Some((x, y)) = input.mouse_pos else {
             self.designer.hover = None;
+            self.designer.button_hover = None;
+            self.designer.option_hover = None;
             return;
         };
+        self.designer.button_hover =
+            designer_action_at(x, y).or_else(|| designer_frame_action_at(x, y));
+        self.designer.option_hover = designer_option_at(x, y);
         if let Some((px, py)) = designer_canvas_at(x, y) {
             self.designer.hover = Some((px, py));
             if input.mouse_left {
@@ -1935,6 +2560,27 @@ impl Game {
         }
         self.designer.hover = None;
         if input.mouse_pressed && input.mouse_left {
+            let frame_count = self.designer.monster.frame_count();
+            if let Some(frame) = designer_frame_thumb_at(x, y, frame_count) {
+                self.designer_select_frame(frame);
+                return;
+            }
+            if let Some(action) = designer_frame_action_at(x, y) {
+                self.designer_activate(action);
+                return;
+            }
+            if let Some(option) = designer_option_at(x, y) {
+                match option {
+                    DesignerOption::Original | DesignerOption::Watabou => {
+                        self.designer_toggle_option(option);
+                    }
+                    DesignerOption::SeverityLess => self.designer_adjust_severity(-1),
+                    DesignerOption::SeverityMore => self.designer_adjust_severity(1),
+                    DesignerOption::SpeedLess => self.designer_adjust_speed(-1),
+                    DesignerOption::SpeedMore => self.designer_adjust_speed(1),
+                }
+                return;
+            }
             if let Some(color) = designer_palette_at(x, y) {
                 self.designer.color = color;
                 self.designer.name_focus = false;
@@ -2322,6 +2968,7 @@ impl Game {
                 self.editor_update(dt, input);
             }
             Mode::MonsterDesigner => {
+                self.designer_tick(dt);
                 self.designer_update(input);
             }
             Mode::Playing => {
@@ -2806,6 +3453,7 @@ impl Game {
         {
             let level = &self.level;
             for m in self.monsters.iter_mut() {
+                m.frame_time += dt;
                 m.hurt = (m.hurt - dt * 3.0).max(0.0);
                 if m.hp <= 0 {
                     m.dead_timer -= dt;
@@ -3291,6 +3939,34 @@ mod tests {
         }
     }
 
+    fn designer_action_center(action: DesignerAction) -> (f32, f32) {
+        let (x, y, w, h) = designer_action_rect(action);
+        (x + w * 0.5, y + h * 0.5)
+    }
+
+    fn write_test_ppm(
+        stem: &str,
+        width: usize,
+        height: usize,
+        pixel: impl Fn(usize, usize) -> [u8; 3],
+    ) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "{stem}_{}_{}.ppm",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut data = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&pixel(x, y));
+            }
+        }
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
     /// Replace the shipped level with a wide open map so movement tests do not
     /// depend on the original level's walls or spawn positions.
     fn open_arena(g: &mut Game) {
@@ -3444,6 +4120,37 @@ mod tests {
             (g.monsters[0].y - (y_before - 1.0)).abs() < 0.001,
             "a step advances exactly one tile, got y={}",
             g.monsters[0].y
+        );
+    }
+
+    #[test]
+    fn custom_monster_animation_advances_during_play() {
+        let mut g = room();
+        let (px, py) = (g.player.x, g.player.y);
+        let mut art = CustomMonster::blank("ANIMATED");
+        assert!(art.add_frame());
+        art.set_frame(0, 4, 4, 14);
+        art.set_frame(1, 5, 5, 12);
+        art.frame_speed = custom_monster::MAX_FRAME_SPEED;
+        let custom_index = g.custom_monsters.len() as u8;
+        g.custom_monsters.push(art);
+        g.monsters.push(Monster::with_custom(
+            0,
+            px + 4.0,
+            py,
+            Some(custom_index),
+            custom_monster::MIN_SEVERITY,
+        ));
+
+        assert_eq!(g.monsters[0].frame_time, 0.0);
+        step(&mut g, 3, &Input::default());
+        let monster = &g.monsters[0];
+        let art = &g.custom_monsters[custom_index as usize];
+        assert!(monster.frame_time > 0.0, "play should tick the art clock");
+        assert_eq!(
+            art.frame_index_at_time(monster.frame_time),
+            1,
+            "the second frame should be visible after three logic frames at max speed"
         );
     }
 
@@ -4292,10 +4999,7 @@ mod tests {
             },
         );
         assert_eq!(g.designer.monster.get(2, 3), 15);
-        let clear = (
-            DESIGNER_PANEL_X + 20.0,
-            DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP + 8.0,
-        );
+        let clear = designer_action_center(DesignerAction::Clear);
         step(
             &mut g,
             1,
@@ -4389,10 +5093,7 @@ mod tests {
         g.open_designer();
         g.designer.monster = CustomMonster::blank("OTHER");
         g.designer.load_index = index;
-        let load = (
-            DESIGNER_PANEL_X + 20.0,
-            DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 2.0 + 8.0,
-        );
+        let load = designer_action_center(DesignerAction::Load);
         step(
             &mut g,
             1,
@@ -5401,6 +6102,224 @@ mod tests {
     }
 
     #[test]
+    fn designer_source_boxes_and_severity_arrows_update_the_monster() {
+        let mut g = Game::new();
+        g.open_designer();
+        assert!(!g.designer.monster.original);
+        assert!(!g.designer.monster.watabou);
+        assert_eq!(g.designer.monster.severity, 1);
+
+        let clicks = [
+            (DESIGNER_OPTION_X + 4.0, DESIGNER_OPTION_Y + 4.0),
+            (
+                DESIGNER_OPTION_X + DESIGNER_CHECKBOX_STEP + 4.0,
+                DESIGNER_OPTION_Y + 4.0,
+            ),
+            (DESIGNER_SEVERITY_MORE_X + 4.0, DESIGNER_OPTION_Y + 4.0),
+            (DESIGNER_SEVERITY_MORE_X + 4.0, DESIGNER_OPTION_Y + 4.0),
+            (DESIGNER_SEVERITY_LESS_X + 4.0, DESIGNER_OPTION_Y + 4.0),
+        ];
+        for pos in clicks {
+            step(
+                &mut g,
+                1,
+                &Input {
+                    mouse_pos: Some(pos),
+                    mouse_left: true,
+                    mouse_pressed: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(g.designer.monster.original);
+        assert!(g.designer.monster.watabou);
+        assert_eq!(g.designer.monster.severity, 2);
+
+        g.designer.monster.severity = custom_monster::MAX_SEVERITY;
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((DESIGNER_SEVERITY_MORE_X + 4.0, DESIGNER_OPTION_Y + 4.0)),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.severity, custom_monster::MAX_SEVERITY);
+    }
+
+    #[test]
+    fn designer_frame_controls_add_select_delete_and_change_speed() {
+        let mut g = Game::new();
+        g.open_designer();
+        assert_eq!(g.designer.monster.frame_count(), 1);
+        assert_eq!(
+            g.designer.monster.frame_speed,
+            custom_monster::DEFAULT_FRAME_SPEED
+        );
+
+        let add = (
+            DESIGNER_FRAME_ADD_X + DESIGNER_FRAME_BUTTON_W * 0.5,
+            DESIGNER_FRAME_Y + DESIGNER_FRAME_CELL * 0.5,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(add),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.frame_count(), 2);
+        assert_eq!(g.designer.frame_index, 1, "add should select the new frame");
+
+        // Give the second frame a unique pixel so deleting the first is visible.
+        g.designer.monster.set_frame(1, 6, 7, 11);
+
+        let first_thumb = (
+            DESIGNER_FRAME_X + DESIGNER_FRAME_CELL * 0.5,
+            DESIGNER_FRAME_Y + DESIGNER_FRAME_CELL * 0.5,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(first_thumb),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.frame_index, 0);
+
+        // Painting now targets the selected frame only.
+        let canvas_pixel = (
+            DESIGNER_CANVAS_X + 2.5 * DESIGNER_PIXEL,
+            DESIGNER_CANVAS_Y + 3.5 * DESIGNER_PIXEL,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(canvas_pixel),
+                mouse_left: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.get_frame(0, 2, 3), 14);
+        assert_eq!(g.designer.monster.get_frame(1, 2, 3), TRANSPARENT);
+
+        let more = (DESIGNER_SPEED_MORE_X + 4.0, DESIGNER_SPEED_LESS_Y + 4.0);
+        let less = (DESIGNER_SPEED_LESS_X + 4.0, DESIGNER_SPEED_LESS_Y + 4.0);
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(more),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            g.designer.monster.frame_speed,
+            custom_monster::DEFAULT_FRAME_SPEED + 1
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(less),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            g.designer.monster.frame_speed,
+            custom_monster::DEFAULT_FRAME_SPEED
+        );
+
+        let remove = (
+            DESIGNER_FRAME_DEL_X + DESIGNER_FRAME_BUTTON_W * 0.5,
+            DESIGNER_FRAME_Y + DESIGNER_FRAME_CELL * 0.5,
+        );
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some(remove),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.frame_count(), 1);
+        assert_eq!(g.designer.frame_index, 0);
+        assert_eq!(g.designer.monster.get_frame(0, 6, 7), 11);
+        assert_eq!(g.designer.monster.get_frame(0, 2, 3), TRANSPARENT);
+    }
+
+    #[test]
+    fn severity_scales_danger_and_footprint() {
+        let mild = Monster::with_custom(0, 0.0, 0.0, None, 1);
+        let fierce = Monster::with_custom(0, 0.0, 0.0, None, 5);
+        assert!(fierce.damage > mild.damage);
+        assert!(fierce.speed > mild.speed);
+        assert!(fierce.size > mild.size);
+        assert!(fierce.hit_radius > mild.hit_radius);
+    }
+
+    #[test]
+    fn checked_source_monsters_are_auto_added_only_to_their_level_source() {
+        let mut g = Game::new();
+        let mut original = CustomMonster::blank("ORIGINAL_ONLY");
+        original.base_kind = 0;
+        original.set(8, 8, 15);
+        original.original = true;
+        original.severity = 3;
+        let mut watabou = CustomMonster::blank("WATABOU_ONLY");
+        watabou.base_kind = 1;
+        watabou.set(8, 8, 15);
+        watabou.watabou = true;
+        g.custom_monsters = vec![original, watabou];
+
+        let mut original_level = level::load_level(0).unwrap();
+        let before = original_level.monsters.len();
+        g.inject_source_monsters(&mut original_level, EditorSource::Original, 0);
+        assert!(original_level.monsters.len() > before);
+        assert!(
+            original_level
+                .monsters
+                .iter()
+                .any(|m| m.custom == Some(0) && m.kind == 0)
+        );
+        assert!(original_level.monsters.iter().all(|m| m.custom != Some(1)));
+
+        let mut watabou_level = level::load_level(0).unwrap();
+        let before = watabou_level.monsters.len();
+        g.inject_source_monsters(&mut watabou_level, EditorSource::Watabou, 0);
+        assert!(watabou_level.monsters.len() > before);
+        assert!(
+            watabou_level
+                .monsters
+                .iter()
+                .any(|m| m.custom == Some(1) && m.kind == 1)
+        );
+        assert!(watabou_level.monsters.iter().all(|m| m.custom != Some(0)));
+
+        g.apply_level(original_level, true);
+        assert!(
+            g.monsters
+                .iter()
+                .any(|m| m.custom == Some(0) && m.severity == 3 && m.size > 2)
+        );
+    }
+
+    #[test]
     fn designer_builtin_template_click_copies_original_artwork() {
         let mut g = Game::new();
         g.open_designer();
@@ -5420,11 +6339,11 @@ mod tests {
         let original = &custom_monster::builtin_monsters()[0];
         assert_eq!(g.designer.monster.name, "GOBLIN_COPY");
         assert_eq!(g.designer.monster.base_kind, 0);
-        assert_eq!(
-            g.designer.monster.pixels.as_slice(),
-            original.pixels.as_slice()
-        );
+        assert_eq!(g.designer.monster.frames, original.frames);
         assert!(g.designer.monster.any_pixels());
+        assert!(g.designer.monster.original);
+        assert!(!g.designer.monster.watabou);
+        assert_eq!(g.designer.monster.severity, original.severity);
         assert_eq!(g.designer.template_index, 0);
         assert_eq!(original.name, "GOBLIN", "template is read-only");
     }
@@ -5436,6 +6355,8 @@ mod tests {
         let mut source = CustomMonster::blank("SOURCE");
         source.base_kind = 5;
         source.set(3, 4, 12);
+        source.watabou = true;
+        source.severity = 4;
         g.custom_monsters = vec![source.clone()];
 
         let slot = BUILTIN_MONSTER_COUNT;
@@ -5453,8 +6374,52 @@ mod tests {
         assert_eq!(g.designer.monster.name, "SOURCE_COPY");
         assert_eq!(g.designer.monster.base_kind, 5);
         assert_eq!(g.designer.monster.get(3, 4), 12);
+        assert!(!g.designer.monster.original);
+        assert!(g.designer.monster.watabou);
+        assert_eq!(g.designer.monster.severity, 4);
         assert_eq!(g.custom_monsters[0].name, "SOURCE", "template is read-only");
         assert_eq!(g.designer.load_index, 0);
+        assert_eq!(g.designer.template_index, slot);
+    }
+
+    #[test]
+    fn multiframe_saved_monster_uses_one_template_slot() {
+        let mut source = CustomMonster::blank("WALKER");
+        assert!(source.add_frame());
+        assert!(source.add_frame());
+        source.set_frame(0, 4, 4, 14);
+        source.set_frame(1, 8, 8, 12);
+        source.set_frame(2, 12, 12, 10);
+        assert_eq!(source.frame_count(), 3);
+
+        let mut g = Game::new();
+        g.custom_monsters = vec![source.clone()];
+        g.open_designer();
+        let count = designer_template_count(g.custom_monsters.len());
+        assert_eq!(count, BUILTIN_MONSTER_COUNT + 1);
+
+        let slot = BUILTIN_MONSTER_COUNT;
+        let (tx, ty) = designer_template_cell(slot);
+        assert_eq!(designer_template_at(tx + 6.0, ty + 6.0, count), Some(slot));
+        let stride = DESIGNER_TEMPLATE_CELL + DESIGNER_TEMPLATE_GAP;
+        assert_eq!(
+            designer_template_at(tx + 6.0 + stride, ty + 6.0, count),
+            None,
+            "extra animation frames must not become extra template thumbnails"
+        );
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                mouse_pos: Some((tx + 6.0, ty + 6.0)),
+                mouse_left: true,
+                mouse_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.designer.monster.frame_count(), 3);
+        assert_eq!(designer_template_count(g.custom_monsters.len()), count);
         assert_eq!(g.designer.template_index, slot);
     }
 
@@ -5462,10 +6427,7 @@ mod tests {
     fn designer_image_button_requests_a_file_dialog() {
         let mut g = Game::new();
         g.open_designer();
-        let image = (
-            DESIGNER_PANEL_X + 20.0,
-            DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 3.0 + 8.0,
-        );
+        let image = designer_action_center(DesignerAction::Image);
         step(
             &mut g,
             1,
@@ -5513,6 +6475,255 @@ mod tests {
             "unexpected message: {}",
             g.designer.message
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn image_import_fills_the_selected_frame_without_replacing_the_monster() {
+        let last = MONSTER_GRID - 1;
+        let path = write_test_ppm(
+            "CATACOMB_FRAME_IMPORT",
+            MONSTER_GRID,
+            MONSTER_GRID,
+            |x, y| {
+                if (x == 0 || x == last) && (y == 0 || y == last) {
+                    [0, 0, 0]
+                } else {
+                    [255, 255, 255]
+                }
+            },
+        );
+
+        let mut g = Game::new();
+        g.open_designer();
+        g.designer.monster.name = "KEEP".to_string();
+        g.designer.monster.base_kind = 4;
+        g.designer.monster.original = true;
+        g.designer.monster.severity = 4;
+        g.designer.monster.frame_speed = 7;
+        g.designer.monster.set(3, 3, 12);
+        assert!(g.designer.monster.add_frame());
+        g.designer.monster.set_frame(1, 10, 10, 10);
+        g.designer.frame_index = 1;
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                dropped_file: Some(path.clone()),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(g.designer.frame_index, 1);
+        assert_eq!(g.designer.monster.frame_count(), 2);
+        assert_eq!(g.designer.monster.name, "KEEP");
+        assert_eq!(g.designer.monster.base_kind, 4);
+        assert!(g.designer.monster.original);
+        assert_eq!(g.designer.monster.severity, 4);
+        assert_eq!(g.designer.monster.frame_speed, 7);
+        assert_eq!(g.designer.monster.get_frame(0, 3, 3), 12);
+        assert_eq!(
+            g.designer.monster.get_frame(1, 10, 10),
+            15,
+            "the old frame-1 pixel is replaced by the imported art"
+        );
+        assert_eq!(
+            g.designer
+                .monster
+                .get_frame(1, MONSTER_GRID / 2, MONSTER_GRID / 2),
+            15
+        );
+        assert_eq!(g.designer.monster.get_frame(1, 0, 0), TRANSPARENT);
+        assert_eq!(
+            g.designer.message, "IMPORTED 1 FRAME AT FRAME 2",
+            "unexpected message: {}",
+            g.designer.message
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn spritesheet_import_starts_at_the_selected_frame_and_adds_frames() {
+        let last = MONSTER_GRID - 1;
+        let path = write_test_ppm(
+            "CATACOMB_SHEET_IMPORT",
+            MONSTER_GRID * 2,
+            MONSTER_GRID,
+            |x, y| {
+                let local_x = x % MONSTER_GRID;
+                let corner = (local_x == 0 || local_x == last) && (y == 0 || y == last);
+                if corner {
+                    [0, 0, 0]
+                } else if x < MONSTER_GRID {
+                    [255, 255, 255]
+                } else {
+                    [255, 0, 0]
+                }
+            },
+        );
+
+        let mut g = Game::new();
+        g.open_designer();
+        assert!(g.designer.monster.add_frame());
+        g.designer.monster.set(1, 1, 14);
+        g.designer.frame_index = 1;
+
+        step(
+            &mut g,
+            1,
+            &Input {
+                dropped_file: Some(path.clone()),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(g.designer.frame_index, 1);
+        assert_eq!(g.designer.monster.frame_count(), 3);
+        assert_eq!(g.designer.monster.get_frame(0, 1, 1), 14);
+        assert_eq!(
+            g.designer
+                .monster
+                .get_frame(1, MONSTER_GRID / 2, MONSTER_GRID / 2),
+            15
+        );
+        let red = custom_monster::PALETTE
+            .iter()
+            .position(|(_, color)| *color == crate::art::RED)
+            .unwrap() as i8;
+        assert_eq!(
+            g.designer
+                .monster
+                .get_frame(2, MONSTER_GRID / 2, MONSTER_GRID / 2),
+            red
+        );
+        assert_eq!(
+            g.designer.message, "IMPORTED 2 FRAMES AT FRAME 2",
+            "unexpected message: {}",
+            g.designer.message
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn checked_original_monster_spawns_in_every_original_level() {
+        let mut g = Game::new();
+        let mut monster = CustomMonster::blank("BIG_ORIGINAL");
+        monster.base_kind = 2;
+        monster.original = true;
+        monster.severity = 4;
+        let mut huge = CustomMonster::blank("HUGE_ORIGINAL");
+        huge.base_kind = 4;
+        huge.original = true;
+        huge.severity = 5;
+        g.custom_monsters = vec![monster, huge];
+
+        for i in 0..level::LEVEL_COUNT {
+            let mut lvl = level::load_level(i).unwrap();
+            let before = lvl.monsters.len();
+            g.inject_source_monsters(&mut lvl, EditorSource::Original, i);
+            assert!(
+                lvl.monsters.len() > before,
+                "original level {} did not receive the checked monster",
+                i + 1
+            );
+            assert!(lvl.monsters.iter().any(|m| m.custom == Some(0)));
+            assert!(
+                lvl.monsters.iter().any(|m| m.custom == Some(1)),
+                "severity 5 should still appear on dense original level {}",
+                i + 1
+            );
+        }
+    }
+
+    #[test]
+    fn original_checkbox_is_visible_after_returning_and_toggling_mode() {
+        let mut g = Game::new();
+        let mut monster = CustomMonster::blank("ORIGINAL_PREVIEW");
+        monster.base_kind = 2;
+        monster.original = true;
+        monster.severity = 4;
+        g.custom_monsters = vec![monster];
+
+        // Returning from the designer rebuilds the title backdrop.
+        g.open_designer();
+        g.close_designer();
+        assert_eq!(g.mode, Mode::Title);
+        assert!(
+            g.level.monsters.iter().any(|m| m.custom == Some(0)),
+            "title backdrop should show the saved ORIGINAL monster"
+        );
+
+        // Switching sources rebuilds it again, so a monster checked only for
+        // ORIGINAL disappears in WATABOU and comes back when toggled to ORIGINAL.
+        g.watabou = true;
+        step(
+            &mut g,
+            1,
+            &Input {
+                menu_toggle: true,
+                ..Default::default()
+            },
+        );
+        assert!(!g.watabou);
+        assert!(
+            g.level.monsters.iter().any(|m| m.custom == Some(0)),
+            "switching back to ORIGINAL should refresh the monster preview"
+        );
+
+        g.start_new_game(g.title_choice);
+        assert!(
+            g.monsters.iter().any(|m| m.custom == Some(0)),
+            "starting an ORIGINAL run should spawn the checked monster"
+        );
+    }
+
+    #[test]
+    fn designer_delete_refuses_originals_and_removes_saved_monsters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "GAME_DELETE_TEST_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut monster = CustomMonster::blank(&name);
+        monster.set(6, 6, 9);
+        let path = custom_monster::save_custom_monster(&monster).unwrap();
+
+        let mut g = Game::new();
+        g.custom_monsters = custom_monster::load_custom_monsters();
+        let index = g
+            .custom_monsters
+            .iter()
+            .position(|m| m.name == name)
+            .expect("newly saved monster should be in the pool");
+
+        let delete = designer_action_center(DesignerAction::Delete);
+        assert_eq!(
+            designer_action_at(delete.0, delete.1),
+            Some(DesignerAction::Delete)
+        );
+
+        g.open_designer();
+        g.designer.template_index = 0;
+        g.designer_activate(DesignerAction::Delete);
+        assert_eq!(g.designer.message, "ORIGINAL MONSTERS CANNOT BE DELETED");
+        assert!(
+            path.exists(),
+            "built-in deletion must not touch saved files"
+        );
+
+        g.designer.template_index = BUILTIN_MONSTER_COUNT + index;
+        g.designer.selected_path = Some(path.clone());
+        g.designer_activate(DesignerAction::Delete);
+        assert!(
+            g.designer.message.starts_with("DELETED"),
+            "unexpected message: {}",
+            g.designer.message
+        );
+        assert!(!path.exists(), "saved monster file should be removed");
+        assert!(g.custom_monsters.iter().all(|m| m.name != name));
         let _ = std::fs::remove_file(path);
     }
 }

@@ -1,10 +1,11 @@
 //! Player-drawn monsters.
 //!
-//! A custom monster is a 16x16 EGA pixel sprite plus one of the eight original
-//! monster behaviours. The level editor treats it as a monster brush; gameplay
-//! keeps the selected behaviour (speed, damage, shooting, footprint) and only
-//! swaps the artwork. Files live in `assets/custom/monsters` and are loaded at
-//! runtime, like custom levels.
+//! A custom monster is one or more 64x64 EGA pixel frames plus one of the eight
+//! original monster behaviours. The level editor treats it as a monster brush;
+//! gameplay keeps the selected behaviour (speed, damage, shooting, footprint)
+//! and cycles the artwork frames while it moves. Files live in
+//! `assets/custom/monsters` and are loaded at runtime, like custom levels.
+//! Version-1 (16x16) and version-2 (32x32) files are upscaled on load.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -14,8 +15,27 @@ use crate::art::{
     RED, Rgba, WHITE, YELLOW,
 };
 
-/// Side of the designer canvas, in pixels.
-pub const GRID: usize = 16;
+/// Side of each designer frame, in pixels. Four times the original 16x16
+/// canvas, drawn at quarter-size cells so it keeps the same screen footprint.
+pub const GRID: usize = 64;
+/// Saved-file versions. Version 1 held one 16x16 grid, version 2 held 32x32
+/// frames, and version 3 stores the current 64x64 frames.
+const LEGACY_V1_GRID: usize = 16;
+const LEGACY_V2_GRID: usize = 32;
+const CURRENT_VERSION: u64 = 3;
+/// Maximum number of animation frames in one custom monster.
+pub const MAX_FRAMES: usize = 8;
+/// Animation speed range. Higher means a shorter delay between frames. Saved
+/// files already use these values, so the range stays 1..=8 while the schedule
+/// below is slower at the low end than the old linear 30 Hz mapping.
+pub const MIN_FRAME_SPEED: u8 = 1;
+pub const MAX_FRAME_SPEED: u8 = 8;
+pub const DEFAULT_FRAME_SPEED: u8 = 4;
+/// Seconds between frames for speeds 1 through 8. The old fastest setting is
+/// unchanged (30 Hz), while speed 1 now holds for a full second so long walks
+/// and slow breathing animations are possible.
+pub const FRAME_INTERVALS: [f32; MAX_FRAME_SPEED as usize] =
+    [1.0, 0.75, 0.5, 0.35, 1.0 / 6.0, 0.1, 1.0 / 20.0, 1.0 / 30.0];
 /// How many custom monsters the editor palette can expose at once.
 pub const MAX: usize = 16;
 /// The eight original monsters are also available as designer templates.
@@ -23,6 +43,25 @@ pub const BUILTIN_NAMES: [&str; 8] = [
     "GOBLIN", "SKELETON", "OGRE", "GARGOYLE", "DRAGON", "TURBOGRE", "GUN N", "GUN W",
 ];
 pub const BUILTIN_COUNT: usize = BUILTIN_NAMES.len();
+/// Relative danger of each original monster, reused when copying one as a template.
+const BUILTIN_SEVERITIES: [u8; BUILTIN_COUNT] = [1, 2, 3, 3, 5, 4, 2, 2];
+/// Designer severity range. Higher means more damage, speed, size and spawns.
+pub const MIN_SEVERITY: u8 = 1;
+pub const MAX_SEVERITY: u8 = 5;
+
+pub fn clamp_severity(value: u8) -> u8 {
+    value.clamp(MIN_SEVERITY, MAX_SEVERITY)
+}
+
+pub fn clamp_frame_speed(value: u8) -> u8 {
+    value.clamp(MIN_FRAME_SPEED, MAX_FRAME_SPEED)
+}
+
+/// Seconds between frames for one designer speed value.
+pub fn frame_interval_for_speed(speed: u8) -> f32 {
+    let speed = clamp_frame_speed(speed);
+    FRAME_INTERVALS[(speed - MIN_FRAME_SPEED) as usize]
+}
 
 pub const PALETTE: [(&str, Rgba); 16] = [
     ("BLACK", BLACK),
@@ -46,11 +85,11 @@ pub const PALETTE: [(&str, Rgba); 16] = [
 /// Transparent is palette entry -1, every colour is 0..=15.
 pub const TRANSPARENT: i8 = -1;
 
-/// Turn one original monster's first frame into an editable 16x16 grid.
+/// Turn an original monster's animation into editable 64x64 frames.
 ///
 /// The bundled sprite tables use the same EGA indices as [`PALETTE`], with `.`
-/// for transparent pixels. Larger monsters are sampled down to the designer's
-/// 16x16 canvas while keeping that behaviour as their base kind.
+/// for transparent pixels. Larger monsters are sampled to the designer grid
+/// while keeping that behaviour as their base kind. Guns only have one frame.
 pub fn builtin_monster(kind: u8) -> CustomMonster {
     let mut monster = CustomMonster::blank(
         BUILTIN_NAMES
@@ -58,21 +97,29 @@ pub fn builtin_monster(kind: u8) -> CustomMonster {
             .copied()
             .unwrap_or("MONSTER"),
     );
-    monster.base_kind = kind.min((BUILTIN_COUNT - 1) as u8);
-    let (frames, size) = crate::monster_art::frames(kind);
-    let Some(frame) = frames.first() else {
-        return monster;
-    };
-    let pixels: Vec<char> = frame.chars().collect();
-    for y in 0..GRID {
-        for x in 0..GRID {
-            let sx = x * size / GRID;
-            let sy = y * size / GRID;
-            let ch = pixels.get(sy * size + sx).copied().unwrap_or('.');
-            let color = ch.to_digit(16).map(|v| v as i8).unwrap_or(TRANSPARENT);
-            monster.set(x, y, color);
+    let kind = kind.min((BUILTIN_COUNT - 1) as u8);
+    monster.base_kind = kind;
+    monster.original = true;
+    monster.severity = BUILTIN_SEVERITIES[kind as usize];
+    let (art, size) = crate::monster_art::frames(kind);
+    monster.frames.clear();
+    for frame in art.iter().take(MAX_FRAMES) {
+        let pixels: Vec<char> = frame.chars().collect();
+        let mut grid = vec![TRANSPARENT; GRID * GRID];
+        for y in 0..GRID {
+            for x in 0..GRID {
+                let sx = x * size / GRID;
+                let sy = y * size / GRID;
+                let ch = pixels.get(sy * size + sx).copied().unwrap_or('.');
+                grid[y * GRID + x] = ch.to_digit(16).map(|v| v as i8).unwrap_or(TRANSPARENT);
+            }
         }
+        monster.frames.push(grid);
     }
+    if monster.frames.is_empty() {
+        monster.frames.push(vec![TRANSPARENT; GRID * GRID]);
+    }
+    monster.frame_speed = DEFAULT_FRAME_SPEED;
     monster
 }
 
@@ -90,8 +137,17 @@ pub struct CustomMonster {
     pub name: String,
     /// One of the eight original behaviours: 0 goblin .. 7 west gun.
     pub base_kind: u8,
-    /// Row-major 16x16 grid of palette indices, `TRANSPARENT` for empty pixels.
-    pub pixels: Vec<i8>,
+    /// Row-major 64x64 grids of palette indices, `TRANSPARENT` for empty cells.
+    /// There is always at least one frame; frame 0 is the still/template image.
+    pub frames: Vec<Vec<i8>>,
+    /// 1..=8. Higher means the animation advances more quickly.
+    pub frame_speed: u8,
+    /// Auto-add this monster to levels loaded from the bundled original set.
+    pub original: bool,
+    /// Auto-add this monster to levels loaded from the Watabou pool.
+    pub watabou: bool,
+    /// 1..=5. Higher severity means stronger, faster, larger, and more spawns.
+    pub severity: u8,
 }
 
 impl CustomMonster {
@@ -99,51 +155,140 @@ impl CustomMonster {
         CustomMonster {
             name: name.into(),
             base_kind: 0,
-            pixels: vec![TRANSPARENT; GRID * GRID],
+            frames: vec![vec![TRANSPARENT; GRID * GRID]],
+            frame_speed: DEFAULT_FRAME_SPEED,
+            original: false,
+            watabou: false,
+            severity: MIN_SEVERITY,
         }
     }
 
+    pub fn frame_count(&self) -> usize {
+        self.frames.len().max(1)
+    }
+
+    pub fn frame_data(&self, frame: usize) -> &[i8] {
+        let index = frame.min(self.frame_count() - 1);
+        &self.frames[index]
+    }
+
+    /// First-frame accessor kept for still-image callers and tests.
+    #[allow(dead_code)]
     pub fn get(&self, x: usize, y: usize) -> i8 {
+        self.get_frame(0, x, y)
+    }
+
+    #[allow(dead_code)]
+    pub fn set(&mut self, x: usize, y: usize, color: i8) {
+        self.set_frame(0, x, y, color);
+    }
+
+    pub fn get_frame(&self, frame: usize, x: usize, y: usize) -> i8 {
         if x >= GRID || y >= GRID {
             return TRANSPARENT;
         }
-        self.pixels[y * GRID + x]
+        self.frame_data(frame)[y * GRID + x]
     }
 
-    pub fn set(&mut self, x: usize, y: usize, color: i8) {
-        if x < GRID && y < GRID {
-            self.pixels[y * GRID + x] = color.clamp(TRANSPARENT, 15);
+    pub fn set_frame(&mut self, frame: usize, x: usize, y: usize, color: i8) {
+        if frame >= self.frames.len() || x >= GRID || y >= GRID {
+            return;
         }
+        self.frames[frame][y * GRID + x] = color.clamp(TRANSPARENT, 15);
     }
 
     pub fn any_pixels(&self) -> bool {
-        self.pixels.iter().any(|&p| p != TRANSPARENT)
+        self.frames
+            .iter()
+            .any(|frame| frame.iter().any(|&p| p != TRANSPARENT))
+    }
+
+    /// Add a frame by duplicating the last one, so the animation starts still
+    /// and the artist can nudge individual frames.
+    pub fn add_frame(&mut self) -> bool {
+        if self.frames.len() >= MAX_FRAMES {
+            return false;
+        }
+        let last = self.frames.last().cloned().unwrap_or_default();
+        self.frames.push(last);
+        true
+    }
+
+    /// Remove a frame and return the closest remaining frame index.
+    pub fn delete_frame(&mut self, frame: usize) -> usize {
+        if self.frames.len() > 1 && frame < self.frames.len() {
+            self.frames.remove(frame);
+        }
+        frame.min(self.frame_count() - 1)
+    }
+
+    /// Overwrite frames starting at `start` with imported art. Frames before
+    /// the start (and after a short sheet) are preserved; new frames are
+    /// appended when needed, up to [`MAX_FRAMES`]. Returns the frames written.
+    pub fn import_frames(&mut self, start: usize, incoming: &[Vec<i8>]) -> usize {
+        let start = start.min(self.frame_count() - 1);
+        let count = incoming.len().min(MAX_FRAMES - start);
+        while self.frames.len() < start + count {
+            self.frames.push(vec![TRANSPARENT; GRID * GRID]);
+        }
+        for (offset, frame) in incoming.iter().take(count).enumerate() {
+            self.frames[start + offset] = frame.clone();
+        }
+        count
+    }
+
+    /// Seconds between animation frames at the current speed setting.
+    pub fn frame_interval(&self) -> f32 {
+        frame_interval_for_speed(self.frame_speed)
+    }
+
+    /// Frame to show after `time` seconds of animation.
+    pub fn frame_index_at_time(&self, time: f32) -> usize {
+        let count = self.frame_count();
+        if count <= 1 {
+            return 0;
+        }
+        (time / self.frame_interval()).floor().max(0.0) as usize % count
     }
 
     pub fn to_value(&self) -> serde_json::Value {
-        let rows: Vec<String> = (0..GRID)
-            .map(|y| {
+        let frames: Vec<Vec<String>> = self
+            .frames
+            .iter()
+            .map(|frame| {
                 (0..GRID)
-                    .map(|x| match self.get(x, y) {
-                        TRANSPARENT => '.'.to_string(),
-                        color => format!("{:X}", color as u8),
+                    .map(|y| {
+                        (0..GRID)
+                            .map(|x| match frame[y * GRID + x] {
+                                TRANSPARENT => '.'.to_string(),
+                                color => format!("{:X}", color as u8),
+                            })
+                            .collect()
                     })
                     .collect()
             })
             .collect();
         serde_json::json!({
-            "version": 1,
+            "version": CURRENT_VERSION,
             "name": self.name,
             "base_kind": self.base_kind,
+            "original": self.original,
+            "watabou": self.watabou,
+            "severity": self.severity,
             "grid": GRID,
-            "pixels": rows,
+            "frame_speed": self.frame_speed,
+            "frames": frames,
         })
     }
 
     pub fn from_value(value: &serde_json::Value) -> Result<CustomMonster, String> {
-        if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
-            return Err("unsupported custom monster version".to_string());
-        }
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        let source_grid = match version {
+            Some(1) => LEGACY_V1_GRID,
+            Some(2) => LEGACY_V2_GRID,
+            Some(3) => GRID,
+            _ => return Err("unsupported custom monster version".to_string()),
+        };
         let name = value
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -154,36 +299,63 @@ impl CustomMonster {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
             .min(7) as u8;
-        let rows = value
-            .get("pixels")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| "custom monster has no pixels".to_string())?;
-        if rows.len() != GRID {
-            return Err("custom monster must have 16 pixel rows".to_string());
-        }
-        let mut pixels = Vec::with_capacity(GRID * GRID);
-        for row in rows {
-            let row = row
-                .as_str()
-                .ok_or_else(|| "custom monster pixel row is not a string".to_string())?;
-            if row.chars().count() != GRID {
-                return Err("custom monster pixel row must be 16 chars".to_string());
-            }
-            for ch in row.chars() {
-                let color = if ch == '.' {
-                    TRANSPARENT
-                } else {
-                    ch.to_digit(16)
-                        .map(|v| v as i8)
-                        .ok_or_else(|| format!("invalid custom monster pixel '{ch}'"))?
-                };
-                pixels.push(color.clamp(TRANSPARENT, 15));
-            }
+        let frames: Vec<Vec<i8>> = if version == Some(1) {
+            let rows = value
+                .get("pixels")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "custom monster has no pixels".to_string())?;
+            let legacy = parse_grid(rows, source_grid)?;
+            vec![upscale_grid(&legacy, source_grid)]
+        } else {
+            let saved = value
+                .get("frames")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "custom monster has no frames".to_string())?;
+            saved
+                .iter()
+                .take(MAX_FRAMES)
+                .map(|frame| -> Result<Vec<i8>, String> {
+                    let rows = frame
+                        .as_array()
+                        .ok_or_else(|| "custom monster frame is not a grid".to_string())?;
+                    let parsed = parse_grid(rows, source_grid)?;
+                    if source_grid == GRID {
+                        Ok(parsed)
+                    } else {
+                        Ok(upscale_grid(&parsed, source_grid))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if frames.is_empty() || frames.iter().any(|frame| frame.len() != GRID * GRID) {
+            return Err("custom monster frame has the wrong size".to_string());
         }
         Ok(CustomMonster {
             name,
             base_kind,
-            pixels,
+            frames,
+            frame_speed: clamp_frame_speed(
+                value
+                    .get("frame_speed")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(DEFAULT_FRAME_SPEED as u64)
+                    .min(MAX_FRAME_SPEED as u64) as u8,
+            ),
+            original: value
+                .get("original")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            watabou: value
+                .get("watabou")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            severity: clamp_severity(
+                value
+                    .get("severity")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(MIN_SEVERITY as u64)
+                    .min(MAX_SEVERITY as u64) as u8,
+            ),
         })
     }
 
@@ -194,41 +366,122 @@ impl CustomMonster {
     }
 }
 
-/// Convert an image file into an editable 16x16 EGA sprite.
+/// Parse one square grid of hex digits. Versions 1, 2 and 3 used 16x16, 32x32
+/// and the current 64x64 designer grids respectively.
+fn parse_grid(rows: &[serde_json::Value], grid: usize) -> Result<Vec<i8>, String> {
+    if rows.len() != grid {
+        return Err(format!("custom monster frame must have {grid} rows"));
+    }
+    let mut pixels = Vec::with_capacity(grid * grid);
+    for row in rows {
+        let row = row
+            .as_str()
+            .ok_or_else(|| "custom monster pixel row is not a string".to_string())?;
+        if row.chars().count() != grid {
+            return Err(format!("custom monster pixel row must be {grid} chars"));
+        }
+        for ch in row.chars() {
+            let color = if ch == '.' {
+                TRANSPARENT
+            } else {
+                ch.to_digit(16)
+                    .map(|v| v as i8)
+                    .ok_or_else(|| format!("invalid custom monster pixel '{ch}'"))?
+            };
+            pixels.push(color.clamp(TRANSPARENT, 15));
+        }
+    }
+    Ok(pixels)
+}
+
+/// Expand a saved grid to the current canvas by repeating each source pixel.
+/// A 16x16 grid becomes 4x4 blocks and a 32x32 grid becomes 2x2 blocks.
+fn upscale_grid(pixels: &[i8], source_grid: usize) -> Vec<i8> {
+    let factor = GRID / source_grid;
+    let mut out = vec![TRANSPARENT; GRID * GRID];
+    for y in 0..GRID {
+        for x in 0..GRID {
+            out[y * GRID + x] = pixels[(y / factor) * source_grid + x / factor];
+        }
+    }
+    out
+}
+
+/// Convert an image (or a spritesheet) into editable 64x64 EGA frames.
 ///
-/// The image is resampled with nearest-neighbour sampling so the result still
-/// reads as pixel art. Fully transparent pixels stay empty. When all four
-/// corners are the same opaque colour, that colour is also treated as a
-/// transparent background, which makes JPEG/BMP sprites with a flat backdrop
-/// usable without a separate alpha channel. Every remaining pixel maps to the
-/// closest original EGA colour.
+/// Images whose width and height are multiples of 64 are sliced into 64x64
+/// cells, left-to-right and top-to-bottom, up to [`MAX_FRAMES`]. Other images
+/// become one frame scaled to the designer grid. Resampling is nearest-neighbour
+/// so the result still reads as pixel art. Fully transparent pixels stay empty.
+/// When a cell's four corners are the same opaque colour, that colour is also
+/// treated as a transparent background, which makes JPEG/BMP sprites with a
+/// flat backdrop usable without an alpha channel. Every remaining pixel maps to
+/// the closest original EGA colour.
+pub fn frames_from_image(path: impl AsRef<Path>) -> Result<Vec<Vec<i8>>, String> {
+    let path = path.as_ref();
+    let rgba = image::open(path)
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let (cols, rows, cell_w, cell_h) = sheet_layout(width, height);
+    let mut frames = Vec::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let cell = image::RgbaImage::from_fn(cell_w, cell_h, |x, y| {
+                *rgba.get_pixel(col * cell_w + x, row * cell_h + y)
+            });
+            let scaled = image::imageops::resize(
+                &cell,
+                GRID as u32,
+                GRID as u32,
+                image::imageops::FilterType::Nearest,
+            );
+            frames.push(frame_from_rgba(&scaled));
+        }
+    }
+    if frames.is_empty() {
+        frames.push(vec![TRANSPARENT; GRID * GRID]);
+    }
+    Ok(frames)
+}
+
+/// Convenience wrapper that builds a standalone monster from an image. The
+/// designer uses [`frames_from_image`] so it can fill the frame being edited
+/// without discarding the rest of the work-in-progress monster.
+#[allow(dead_code)]
 pub fn monster_from_image(path: impl AsRef<Path>) -> Result<CustomMonster, String> {
     let path = path.as_ref();
-    let image =
-        image::open(path).map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("MONSTER");
     let mut monster = CustomMonster::blank(clean_stem(stem));
-    let scaled = image
-        .resize_exact(
-            GRID as u32,
-            GRID as u32,
-            image::imageops::FilterType::Nearest,
-        )
-        .to_rgba8();
+    monster.frames = frames_from_image(path)?;
+    Ok(monster)
+}
 
+/// A 64x64-multiple image is a spritesheet; anything else is a single frame.
+fn sheet_layout(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let grid = GRID as u32;
+    if width >= grid && height >= grid && width % grid == 0 && height % grid == 0 {
+        let cols = (width / grid).min(MAX_FRAMES as u32).max(1);
+        let rows = (height / grid).min(MAX_FRAMES as u32 / cols).max(1);
+        return (cols, rows, grid, grid);
+    }
+    (1, 1, width.max(1), height.max(1))
+}
+
+fn frame_from_rgba(scaled: &image::RgbaImage) -> Vec<i8> {
     let corner = scaled.get_pixel(0, 0).0;
     let corners = [
-        scaled.get_pixel(0, 0).0,
+        corner,
         scaled.get_pixel((GRID - 1) as u32, 0).0,
         scaled.get_pixel(0, (GRID - 1) as u32).0,
         scaled.get_pixel((GRID - 1) as u32, (GRID - 1) as u32).0,
     ];
     let uniform_background =
         corner[3] >= 128 && corners.iter().all(|pixel| color_close(pixel, &corner, 12));
-
+    let mut pixels = vec![TRANSPARENT; GRID * GRID];
     for y in 0..GRID {
         for x in 0..GRID {
             let pixel = scaled.get_pixel(x as u32, y as u32).0;
@@ -240,10 +493,10 @@ pub fn monster_from_image(path: impl AsRef<Path>) -> Result<CustomMonster, Strin
                 .enumerate()
                 .min_by_key(|(_, (_, palette))| color_distance(&pixel, palette))
                 .expect("the EGA palette is never empty");
-            monster.set(x, y, index as i8);
+            pixels[y * GRID + x] = index as i8;
         }
     }
-    Ok(monster)
+    pixels
 }
 
 fn color_close(a: &[u8; 4], b: &[u8; 4], tolerance: u8) -> bool {
@@ -285,13 +538,50 @@ pub fn custom_monster_files() -> Vec<PathBuf> {
     files
 }
 
-pub fn load_custom_monsters() -> Vec<CustomMonster> {
+/// Valid saved monsters paired with their backing files, in the exact order
+/// used by `custom` spawn indices. Keeping the path alongside the parsed
+/// monster means deletion can never remove a different file.
+pub fn custom_monster_entries() -> Vec<(PathBuf, CustomMonster)> {
     custom_monster_files()
-        .iter()
-        .filter_map(|path| std::fs::read(path).ok())
-        .filter_map(|bytes| CustomMonster::from_json(&bytes).ok())
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            let monster = CustomMonster::from_json(&bytes).ok()?;
+            Some((path, monster))
+        })
         .take(MAX)
         .collect()
+}
+
+pub fn load_custom_monsters() -> Vec<CustomMonster> {
+    custom_monster_entries()
+        .into_iter()
+        .map(|(_, monster)| monster)
+        .collect()
+}
+
+/// Backing file for a saved monster index, when one exists.
+pub fn custom_monster_path(index: usize) -> Option<PathBuf> {
+    custom_monster_entries()
+        .into_iter()
+        .nth(index)
+        .map(|(path, _)| path)
+}
+
+/// Delete one exact saved-monster file.
+///
+/// The eight original game monsters are built into the executable and have no
+/// file here. The parent check keeps a stale index from ever deleting anything
+/// outside `assets/custom/monsters`.
+pub fn delete_custom_monster_path(path: &Path) -> Result<String, String> {
+    if path.parent() != Some(monster_dir().as_path()) {
+        return Err("refusing to delete outside the custom monster folder".to_string());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let monster = CustomMonster::from_json(&bytes)?;
+    std::fs::remove_file(path).map_err(|e| format!("failed to delete {}: {e}", path.display()))?;
+    Ok(monster.name)
 }
 
 fn clean_stem(name: &str) -> String {
@@ -339,16 +629,181 @@ mod tests {
     fn custom_monster_json_round_trips_art_and_behaviour() {
         let mut monster = CustomMonster::blank("GHOST");
         monster.base_kind = 4;
+        monster.original = true;
+        monster.watabou = true;
+        monster.severity = 4;
         monster.set(0, 0, 14);
-        monster.set(15, 15, 0);
+        monster.set(GRID - 1, GRID - 1, 0);
         monster.set(8, 8, TRANSPARENT);
         let value = monster.to_value();
+        assert_eq!(value["version"], CURRENT_VERSION);
+        assert_eq!(value["grid"], GRID);
         let back = CustomMonster::from_value(&value).unwrap();
         assert_eq!(back.name, "GHOST");
         assert_eq!(back.base_kind, 4);
         assert_eq!(back.get(0, 0), 14);
-        assert_eq!(back.get(15, 15), 0);
+        assert_eq!(back.get(GRID - 1, GRID - 1), 0);
         assert_eq!(back.get(8, 8), TRANSPARENT);
+        assert!(back.original);
+        assert!(back.watabou);
+        assert_eq!(back.severity, 4);
+        assert_eq!(back.frame_count(), 1);
+        assert_eq!(back.frame_speed, DEFAULT_FRAME_SPEED);
+    }
+
+    #[test]
+    fn animation_frames_and_speed_round_trip() {
+        let mut monster = CustomMonster::blank("WALKER");
+        monster.set(1, 1, 10);
+        assert!(monster.add_frame());
+        monster.set_frame(1, 2, 2, 12);
+        monster.set_frame(1, 1, 1, TRANSPARENT);
+        monster.frame_speed = MAX_FRAME_SPEED;
+        let mut back = CustomMonster::from_value(&monster.to_value()).unwrap();
+        assert_eq!(back.frame_count(), 2);
+        assert_eq!(back.get_frame(0, 1, 1), 10);
+        assert_eq!(back.get_frame(1, 1, 1), TRANSPARENT);
+        assert_eq!(back.get_frame(1, 2, 2), 12);
+        assert_eq!(back.frame_speed, MAX_FRAME_SPEED);
+        assert!(
+            back.frame_interval() < CustomMonster::blank("X").frame_interval(),
+            "a higher speed should shorten the delay"
+        );
+        assert_eq!(back.delete_frame(0), 0);
+        assert_eq!(back.frame_count(), 1);
+        assert_eq!(back.get(1, 1), TRANSPARENT, "the second frame remains");
+    }
+
+    #[test]
+    fn frame_speed_schedule_allows_much_slower_animation() {
+        let slow = frame_interval_for_speed(MIN_FRAME_SPEED);
+        let fast = frame_interval_for_speed(MAX_FRAME_SPEED);
+        assert!(
+            (slow - 1.0).abs() < 0.001,
+            "speed 1 should hold a frame for a full second"
+        );
+        assert!(
+            (fast - 1.0 / 30.0).abs() < 0.001,
+            "the old fastest setting is preserved"
+        );
+        for speed in MIN_FRAME_SPEED..MAX_FRAME_SPEED {
+            assert!(
+                frame_interval_for_speed(speed) > frame_interval_for_speed(speed + 1),
+                "each speed step should shorten the delay"
+            );
+        }
+
+        let mut monster = CustomMonster::blank("SLOW");
+        monster.frame_speed = MIN_FRAME_SPEED;
+        assert!(monster.add_frame());
+        assert_eq!(monster.frame_index_at_time(0.99), 0);
+        assert_eq!(monster.frame_index_at_time(1.01), 1);
+    }
+
+    #[test]
+    fn legacy_custom_monsters_are_upscaled_and_default_to_unlisted_and_mild() {
+        let mut rows = vec![".".repeat(LEGACY_V1_GRID); LEGACY_V1_GRID];
+        rows[0] = format!("F{}", ".".repeat(LEGACY_V1_GRID - 1));
+        let value = serde_json::json!({
+            "version": 1,
+            "name": "OLD",
+            "base_kind": 2,
+            "pixels": rows,
+        });
+        let monster = CustomMonster::from_value(&value).unwrap();
+        assert_eq!(monster.frame_count(), 1);
+        assert_eq!(monster.frames[0].len(), GRID * GRID);
+        assert_eq!(monster.get(0, 0), 15, "old pixels expand to 4x4 blocks");
+        assert_eq!(monster.get(3, 3), 15);
+        assert_eq!(monster.get(4, 0), TRANSPARENT);
+        assert!(!monster.original);
+        assert!(!monster.watabou);
+        assert_eq!(monster.severity, MIN_SEVERITY);
+        assert_eq!(monster.frame_speed, DEFAULT_FRAME_SPEED);
+    }
+
+    #[test]
+    fn version_two_frames_are_upscaled_to_the_current_grid() {
+        let mut rows = vec![".".repeat(LEGACY_V2_GRID); LEGACY_V2_GRID];
+        rows[0] = format!("F{}", ".".repeat(LEGACY_V2_GRID - 1));
+        let value = serde_json::json!({
+            "version": 2,
+            "name": "OLD32",
+            "base_kind": 1,
+            "frame_speed": 6,
+            "frames": [rows],
+        });
+        let monster = CustomMonster::from_value(&value).unwrap();
+        assert_eq!(monster.frame_count(), 1);
+        assert_eq!(monster.get(0, 0), 15, "32x32 pixels expand to 2x2 blocks");
+        assert_eq!(monster.get(1, 1), 15);
+        assert_eq!(monster.get(2, 0), TRANSPARENT);
+        assert_eq!(monster.frame_speed, 6);
+    }
+
+    #[test]
+    fn imported_frames_overwrite_from_the_selected_frame() {
+        let mut monster = CustomMonster::blank("KEEP");
+        monster.base_kind = 3;
+        monster.original = true;
+        monster.severity = 4;
+        monster.frame_speed = 7;
+        monster.set(0, 0, 14);
+        assert!(monster.add_frame());
+        monster.set_frame(1, 5, 5, 10);
+        assert!(monster.add_frame());
+        monster.set_frame(2, 7, 7, 9);
+
+        let mut first = vec![TRANSPARENT; GRID * GRID];
+        first[10 * GRID + 10] = 12;
+        assert_eq!(monster.import_frames(1, &[first.clone()]), 1);
+        assert_eq!(monster.frame_count(), 3);
+        assert_eq!(monster.get_frame(0, 0, 0), 14, "earlier frames survive");
+        assert_eq!(monster.get_frame(1, 5, 5), TRANSPARENT);
+        assert_eq!(monster.get_frame(1, 10, 10), 12);
+        assert_eq!(monster.get_frame(2, 7, 7), 9, "later frames survive");
+
+        let mut second = vec![TRANSPARENT; GRID * GRID];
+        second[20 * GRID + 20] = 11;
+        assert_eq!(monster.import_frames(2, &[first.clone(), second]), 2);
+        assert_eq!(monster.frame_count(), 4);
+        assert_eq!(monster.get_frame(1, 10, 10), 12, "earlier import survives");
+        assert_eq!(monster.get_frame(2, 10, 10), 12);
+        assert_eq!(monster.get_frame(3, 20, 20), 11, "new frame is appended");
+        assert_eq!(monster.get_frame(0, 0, 0), 14);
+        assert_eq!(monster.base_kind, 3);
+        assert!(monster.original);
+        assert_eq!(monster.severity, 4);
+        assert_eq!(monster.frame_speed, 7);
+    }
+
+    #[test]
+    fn severity_values_are_clamped_on_load() {
+        let mut value = serde_json::json!({
+            "version": 1,
+            "name": "WILD",
+            "pixels": vec!["F".repeat(16); 16],
+        });
+        value["severity"] = serde_json::json!(99);
+        assert_eq!(
+            CustomMonster::from_value(&value).unwrap().severity,
+            MAX_SEVERITY
+        );
+        value["severity"] = serde_json::json!(0);
+        assert_eq!(
+            CustomMonster::from_value(&value).unwrap().severity,
+            MIN_SEVERITY
+        );
+        value["severity"] = serde_json::json!(256);
+        assert_eq!(
+            CustomMonster::from_value(&value).unwrap().severity,
+            MAX_SEVERITY
+        );
+        value["severity"] = serde_json::json!(u64::MAX);
+        assert_eq!(
+            CustomMonster::from_value(&value).unwrap().severity,
+            MAX_SEVERITY
+        );
     }
 
     #[test]
@@ -362,17 +817,73 @@ mod tests {
         );
         let mut monster = CustomMonster::blank(&name);
         monster.set(1, 1, 15);
+        monster.original = true;
+        monster.watabou = true;
+        monster.severity = 5;
         let first = save_custom_monster(&monster).unwrap();
         let second = save_custom_monster(&monster).unwrap();
         assert_ne!(first, second);
         assert_eq!(load_custom_monsters().len() >= 2, true);
         let back = CustomMonster::from_json(&std::fs::read(&first).unwrap()).unwrap();
         assert_eq!(back.get(1, 1), 15);
+        assert!(back.original);
+        assert!(back.watabou);
+        assert_eq!(back.severity, 5);
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
     }
 
-    fn write_test_ppm(stem: &str) -> PathBuf {
+    #[test]
+    fn multiframe_monster_saves_as_one_template_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "MULTIFRAME_TEST_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut monster = CustomMonster::blank(&name);
+        monster.set(2, 2, 14);
+        assert!(monster.add_frame());
+        monster.set_frame(1, 6, 6, 12);
+        assert!(monster.add_frame());
+        monster.set_frame(2, 10, 10, 10);
+        let path = save_custom_monster(&monster).unwrap();
+
+        let matches: Vec<_> = load_custom_monsters()
+            .into_iter()
+            .filter(|saved| saved.name == name)
+            .collect();
+        assert_eq!(matches.len(), 1, "three frames must still be one monster");
+        assert_eq!(matches[0].frame_count(), 3);
+        assert_eq!(matches[0].get_frame(2, 10, 10), 10);
+        assert_eq!(custom_monster_files().len() >= 1, true);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saved_monster_can_be_deleted_by_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "DELETE_TEST_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut monster = CustomMonster::blank(&name);
+        monster.set(4, 4, 13);
+        let path = save_custom_monster(&monster).unwrap();
+
+        assert_eq!(delete_custom_monster_path(&path).unwrap(), name);
+        assert!(!path.exists(), "delete should remove the backing JSON file");
+        assert!(load_custom_monsters().iter().all(|m| m.name != name));
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn write_test_ppm_size<F>(stem: &str, width: usize, height: usize, pixel: F) -> PathBuf
+    where
+        F: Fn(usize, usize) -> Rgba,
+    {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -380,16 +891,22 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut data = format!("P6\n{GRID} {GRID}\n255\n").into_bytes();
-        for y in 0..GRID {
-            for x in 0..GRID {
-                let corner = matches!((x, y), (0, 0) | (15, 0) | (0, 15) | (15, 15));
-                let color = if corner { BLACK } else { WHITE };
-                data.extend_from_slice(&color[..3]);
+        let mut data = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&pixel(x, y)[..3]);
             }
         }
         std::fs::write(&path, data).unwrap();
         path
+    }
+
+    fn write_test_ppm(stem: &str) -> PathBuf {
+        write_test_ppm_size(stem, GRID, GRID, |x, y| {
+            let last = GRID - 1;
+            let corner = (x == 0 || x == last) && (y == 0 || y == last);
+            if corner { BLACK } else { WHITE }
+        })
     }
 
     #[test]
@@ -401,9 +918,44 @@ mod tests {
             "file stem should name the monster: {}",
             monster.name
         );
+        let last = GRID - 1;
         assert_eq!(monster.get(0, 0), TRANSPARENT, "corner background clears");
-        assert_eq!(monster.get(15, 15), TRANSPARENT);
-        assert_eq!(monster.get(8, 8), 15, "white maps to EGA white");
+        assert_eq!(monster.get(last, last), TRANSPARENT);
+        assert_eq!(
+            monster.get(GRID / 2, GRID / 2),
+            15,
+            "white maps to EGA white"
+        );
+        assert!(!monster.original);
+        assert!(!monster.watabou);
+        assert_eq!(monster.severity, MIN_SEVERITY);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn image_import_slices_a_spritesheet_into_frames() {
+        let path = write_test_ppm_size("CATACOMB_SHEET", GRID * 2, GRID, |x, y| {
+            let last = GRID - 1;
+            let local_x = x % GRID;
+            let corner = (local_x == 0 || local_x == last) && (y == 0 || y == last);
+            if corner {
+                BLACK
+            } else if x < GRID {
+                WHITE
+            } else {
+                RED
+            }
+        });
+        let monster = monster_from_image(&path).unwrap();
+        assert_eq!(monster.frame_count(), 2, "a two-cell sheet has two frames");
+        assert_eq!(monster.get_frame(0, GRID / 2, GRID / 2), 15);
+        let red = PALETTE.iter().position(|(_, color)| *color == RED).unwrap() as i8;
+        assert_eq!(monster.get_frame(1, GRID / 2, GRID / 2), red);
+        assert_eq!(
+            monster.get_frame(0, 0, 0),
+            TRANSPARENT,
+            "each cell clears its own background"
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -413,8 +965,20 @@ mod tests {
         assert_eq!(templates.len(), BUILTIN_COUNT);
         assert_eq!(templates[0].name, "GOBLIN");
         assert_eq!(templates[0].base_kind, 0);
+        assert_eq!(templates[0].severity, 1);
+        assert!(templates[0].original);
+        assert_eq!(
+            templates[4].severity, 5,
+            "the dragon is the most severe built-in"
+        );
         assert_eq!(templates[7].name, "GUN W");
-        assert!(templates.iter().all(|m| m.pixels.len() == GRID * GRID));
+        assert!(
+            templates
+                .iter()
+                .all(|m| m.frames.iter().all(|f| f.len() == GRID * GRID))
+        );
+        assert!(templates[0].frame_count() > 1, "walking monsters animate");
+        assert_eq!(templates[7].frame_count(), 1, "guns are stationary");
         assert!(
             templates.iter().all(CustomMonster::any_pixels),
             "every original monster should contribute artwork"

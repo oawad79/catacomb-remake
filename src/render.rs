@@ -5,17 +5,23 @@ use bytemuck::{Pod, Zeroable};
 use crate::art::*;
 use crate::custom_monster::{
     BUILTIN_COUNT as BUILTIN_MONSTER_COUNT, CustomMonster, GRID as MONSTER_GRID,
-    PALETTE as MONSTER_PALETTE, TRANSPARENT as MONSTER_TRANSPARENT, builtin_monsters,
+    MAX_FRAMES as DESIGNER_MAX_FRAMES, MIN_SEVERITY, PALETTE as MONSTER_PALETTE,
+    TRANSPARENT as MONSTER_TRANSPARENT, builtin_monsters,
 };
 use crate::game::{
-    BODY_MAX, ConfigRow, DESIGNER_BUTTON_STEP, DESIGNER_BUTTON_Y, DESIGNER_CANVAS_X,
-    DESIGNER_CANVAS_Y, DESIGNER_PALETTE_CELL, DESIGNER_PALETTE_COLS, DESIGNER_PALETTE_GAP,
-    DESIGNER_PALETTE_X, DESIGNER_PALETTE_Y, DESIGNER_PANEL_W, DESIGNER_PANEL_X, DESIGNER_PIXEL,
-    DESIGNER_TEMPLATE_CELL, DESIGNER_TEMPLATE_COLS, DESIGNER_TEMPLATE_ROWS, DESIGNER_TEMPLATE_X,
-    EDITOR_BOTTOM, EDITOR_BUTTON_Y, EDITOR_PALETTE_CELL, EDITOR_PANEL_W, EDITOR_PANEL_X,
-    EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP, EditorBrush, EditorRow, EditorSource, EffectKind,
-    Game, Mode, PaintTheme, TILE_PX, TitleRow, VIRTUAL_H, VIRTUAL_W, designer_template_cell,
-    editor_brush_at, editor_palette_cell, monster_behavior_name,
+    BODY_MAX, ConfigRow, DESIGNER_CANVAS_X, DESIGNER_CANVAS_Y, DESIGNER_CHECKBOX_STEP,
+    DESIGNER_FRAME_ADD_X, DESIGNER_FRAME_BUTTON_W, DESIGNER_FRAME_CELL, DESIGNER_FRAME_DEL_X,
+    DESIGNER_FRAME_GAP, DESIGNER_FRAME_X, DESIGNER_FRAME_Y, DESIGNER_OPTION_X, DESIGNER_OPTION_Y,
+    DESIGNER_PALETTE_CELL, DESIGNER_PALETTE_COLS, DESIGNER_PALETTE_GAP, DESIGNER_PALETTE_X,
+    DESIGNER_PALETTE_Y, DESIGNER_PANEL_W, DESIGNER_PANEL_X, DESIGNER_PIXEL,
+    DESIGNER_SEVERITY_LESS_X, DESIGNER_SEVERITY_MORE_X, DESIGNER_SEVERITY_X, DESIGNER_SMALL_BUTTON,
+    DESIGNER_SPEED_LESS_X, DESIGNER_SPEED_LESS_Y, DESIGNER_SPEED_MORE_X, DESIGNER_SPEED_X,
+    DESIGNER_SPEED_Y, DESIGNER_TEMPLATE_CELL, DESIGNER_TEMPLATE_COLS, DESIGNER_TEMPLATE_ROWS,
+    DESIGNER_TEMPLATE_X, DesignerAction, DesignerOption, EDITOR_BOTTOM, EDITOR_BUTTON_Y,
+    EDITOR_PALETTE_CELL, EDITOR_PANEL_W, EDITOR_PANEL_X, EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP,
+    EditorBrush, EditorRow, EditorSource, EffectKind, Game, Mode, PaintTheme, TILE_PX, TitleRow,
+    VIRTUAL_H, VIRTUAL_W, designer_action_rect, designer_template_cell, editor_brush_at,
+    editor_palette_cell, monster_behavior_name, monster_footprint,
 };
 use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
 
@@ -508,13 +514,15 @@ fn draw_world(game: &Game, b: &mut Batch) {
                     .custom
                     .and_then(|index| game.custom_monsters.get(index as usize))
                 {
-                    // A custom monster is a 16x16 design scaled to one virtual
-                    // pixel per design pixel per footprint tile, so it occupies
-                    // the same on-screen body as the original behaviour.
-                    let size = m.size as f32 * TILE_PX;
+                    // A custom monster's current 64x64 frame is scaled over the
+                    // footprint tiles. Designer severity grows that footprint,
+                    // and therefore the sprite, while frame_time picks the frame.
+                    let size = monster_footprint(m.kind, m.severity) as f32 * TILE_PX;
+                    let frame = custom.frame_index_at_time(m.frame_time);
                     draw_custom_sprite(
                         b,
                         custom,
+                        frame,
                         m.x * TILE_PX - size * 0.5 + ox,
                         m.y * TILE_PX - size * 0.5 + oy,
                         size,
@@ -1256,12 +1264,28 @@ fn draw_editor(game: &Game, b: &mut Batch) {
         if cx < -24.0 || cx > view_w + 24.0 || cy < EDITOR_TOP - 24.0 || cy > VIRTUAL_H {
             continue;
         }
-        let size = 28.0;
+        let severity = m
+            .custom
+            .and_then(|index| game.custom_monsters.get(index as usize))
+            .map(|custom| custom.severity)
+            .unwrap_or(MIN_SEVERITY);
+        let footprint_scale = monster_footprint(m.kind, severity) as f32
+            / crate::level::MonsterSpawn::size(m.kind) as f32;
+        let size = 28.0 * footprint_scale;
         if let Some(custom) = m
             .custom
             .and_then(|index| game.custom_monsters.get(index as usize))
         {
-            draw_custom_sprite(b, custom, cx - size * 0.5, cy - size * 0.5, size, WHITE_F);
+            let frame = custom.frame_index_at_time(game.time);
+            draw_custom_sprite(
+                b,
+                custom,
+                frame,
+                cx - size * 0.5,
+                cy - size * 0.5,
+                size,
+                WHITE_F,
+            );
         } else {
             b.monster_cell_scaled(
                 cx - size * 0.5,
@@ -1561,7 +1585,7 @@ fn draw_editor_brush_icon(
     if let Some(kind) = brush.monster_kind() {
         if let EditorBrush::Custom { index, .. } = brush {
             if let Some(monster) = custom.get(index as usize) {
-                draw_custom_sprite(b, monster, x, y, size, WHITE_F);
+                draw_custom_sprite(b, monster, 0, x, y, size, WHITE_F);
                 return;
             }
         }
@@ -1595,35 +1619,47 @@ fn ega_tint(rgba: [u8; 4], tint: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Draw a player-designed 16x16 sprite scaled into a square of `size` pixels.
-/// Transparent cells are skipped so the canvas grid or dungeon floor shows
-/// through them.
+/// Draw one frame of a player-designed sprite scaled into a square of `size`.
+/// Transparent cells are skipped, and horizontal runs share a quad so the
+/// larger 64x64 grids stay cheap even with many monsters on screen.
 fn draw_custom_sprite(
     b: &mut Batch,
     monster: &CustomMonster,
+    frame: usize,
     x: f32,
     y: f32,
     size: f32,
     tint: [f32; 4],
 ) {
     let px = size / MONSTER_GRID as f32;
+    let pixels = monster.frame_data(frame);
     for gy in 0..MONSTER_GRID {
-        for gx in 0..MONSTER_GRID {
-            let color = monster.get(gx, gy);
-            if color == MONSTER_TRANSPARENT {
+        let mut run_start = 0usize;
+        let mut run_color = MONSTER_TRANSPARENT;
+        for gx in 0..=MONSTER_GRID {
+            let color = if gx < MONSTER_GRID {
+                pixels[gy * MONSTER_GRID + gx]
+            } else {
+                MONSTER_TRANSPARENT
+            };
+            if color == run_color {
                 continue;
             }
-            let Some((_, rgba)) = MONSTER_PALETTE.get(color as usize) else {
-                continue;
-            };
-            b.cell(
-                x + gx as f32 * px,
-                y + gy as f32 * px,
-                px,
-                px,
-                CELL_WHITE,
-                ega_tint(*rgba, tint),
-            );
+            let valid = MONSTER_PALETTE
+                .get(run_color as usize)
+                .map(|(_, rgba)| *rgba);
+            if let Some(rgba) = valid {
+                b.cell(
+                    x + run_start as f32 * px,
+                    y + gy as f32 * px,
+                    (gx - run_start) as f32 * px,
+                    px,
+                    CELL_WHITE,
+                    ega_tint(rgba, tint),
+                );
+            }
+            run_start = gx;
+            run_color = color;
         }
     }
 }
@@ -1644,6 +1680,109 @@ fn designer_palette_center_x() -> f32 {
     let grid_width = DESIGNER_PALETTE_COLS as f32 * DESIGNER_PALETTE_CELL
         + (DESIGNER_PALETTE_COLS - 1) as f32 * DESIGNER_PALETTE_GAP;
     DESIGNER_PALETTE_X + grid_width * 0.5
+}
+
+fn draw_option_checkbox(b: &mut Batch, x: f32, y: f32, checked: bool) {
+    b.cell(
+        x,
+        y,
+        14.0,
+        14.0,
+        CELL_WHITE,
+        if checked {
+            YELLOW_F
+        } else {
+            [0.28, 0.31, 0.36, 1.0]
+        },
+    );
+    b.cell(
+        x + 2.0,
+        y + 2.0,
+        10.0,
+        10.0,
+        CELL_BLACK,
+        [0.07, 0.08, 0.11, 1.0],
+    );
+    if checked {
+        b.text(x + 3.0, y + 1.0, 0.85, "X", YELLOW_F);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DesignerButtonStyle {
+    Field,
+    Normal,
+    Primary,
+    Danger,
+}
+
+impl DesignerButtonStyle {
+    fn colors(self) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        match self {
+            Self::Field => ([0.10, 0.13, 0.18, 0.98], [0.40, 0.45, 0.55, 1.0], YELLOW_F),
+            Self::Normal => ([0.14, 0.18, 0.24, 0.98], [0.30, 0.55, 0.62, 1.0], WHITE_F),
+            Self::Primary => ([0.10, 0.27, 0.23, 0.98], [0.30, 0.70, 0.58, 1.0], WHITE_F),
+            Self::Danger => (
+                [0.28, 0.12, 0.14, 0.98],
+                [0.70, 0.30, 0.32, 1.0],
+                [1.0, 0.50, 0.50, 1.0],
+            ),
+        }
+    }
+}
+
+/// A compact button with its text centered inside. The renderer and hit tests
+/// use the same rectangle from `designer_action_rect`, so there is no separate
+/// caption above or beside the control.
+fn designer_button(
+    b: &mut Batch,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: &str,
+    style: DesignerButtonStyle,
+    hovered: bool,
+    active: bool,
+    enabled: bool,
+) {
+    let (mut face, mut edge, mut text_color) = style.colors();
+    if !enabled {
+        face = [0.10, 0.11, 0.14, 0.95];
+        edge = [0.24, 0.26, 0.30, 1.0];
+        text_color = [0.46, 0.44, 0.44, 1.0];
+    } else if hovered {
+        face = [
+            (face[0] + 0.08).min(1.0),
+            (face[1] + 0.08).min(1.0),
+            (face[2] + 0.08).min(1.0),
+            face[3],
+        ];
+        edge = YELLOW_F;
+    }
+    b.cell(x + 2.0, y + 2.0, w, h, CELL_WHITE, [0.01, 0.02, 0.04, 0.9]);
+    b.cell(x, y, w, h, CELL_WHITE, edge);
+    b.cell(x + 2.0, y + 2.0, w - 4.0, h - 4.0, CELL_WHITE, face);
+    b.cell(
+        x + 2.0,
+        y + 2.0,
+        w - 4.0,
+        1.5,
+        CELL_WHITE,
+        [0.62, 0.68, 0.76, 0.75],
+    );
+    b.cell(
+        x + 2.0,
+        y + h - 3.5,
+        w - 4.0,
+        1.5,
+        CELL_WHITE,
+        [0.03, 0.04, 0.07, 0.9],
+    );
+    if active && enabled {
+        b.cell(x + 4.0, y + 4.0, 2.0, h - 8.0, CELL_WHITE, YELLOW_F);
+    }
+    b.text_center(x + w * 0.5, y + (h - 8.0) * 0.5, 0.9, text, text_color);
 }
 
 fn draw_designer(game: &Game, b: &mut Batch) {
@@ -1668,7 +1807,7 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         DESIGNER_CANVAS_X,
         30.0,
         1.0,
-        "16 x 16 PIXEL CANVAS",
+        &format!("{} x {} PIXEL CANVAS", MONSTER_GRID, MONSTER_GRID),
         YELLOW_F,
     );
     for gy in 0..MONSTER_GRID {
@@ -1687,12 +1826,13 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     draw_custom_sprite(
         b,
         &game.designer.monster,
+        game.designer.frame_index,
         DESIGNER_CANVAS_X,
         DESIGNER_CANVAS_Y,
         canvas_size,
         WHITE_F,
     );
-    for step in (0..=MONSTER_GRID).step_by(4) {
+    for step in (0..=MONSTER_GRID).step_by(8) {
         let p = step as f32 * DESIGNER_PIXEL;
         let grid = [0.45, 0.5, 0.58, 0.35];
         b.cell(
@@ -1743,6 +1883,119 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         );
     }
 
+    // Animation frames: click a thumbnail to edit it, +/x to add/remove.
+    b.text(
+        DESIGNER_FRAME_X,
+        DESIGNER_FRAME_Y - 10.0,
+        0.75,
+        "FRAMES",
+        YELLOW_F,
+    );
+    let frame_count = game.designer.monster.frame_count();
+    let stride = DESIGNER_FRAME_CELL + DESIGNER_FRAME_GAP;
+    for index in 0..frame_count.min(DESIGNER_MAX_FRAMES) {
+        let fx = DESIGNER_FRAME_X + index as f32 * stride;
+        let selected = index == game.designer.frame_index;
+        b.cell(
+            fx - 2.0,
+            DESIGNER_FRAME_Y - 2.0,
+            DESIGNER_FRAME_CELL + 4.0,
+            DESIGNER_FRAME_CELL + 4.0,
+            CELL_WHITE,
+            if selected {
+                [1.0, 0.9, 0.2, 0.95]
+            } else {
+                [0.22, 0.25, 0.3, 0.9]
+            },
+        );
+        b.cell(
+            fx,
+            DESIGNER_FRAME_Y,
+            DESIGNER_FRAME_CELL,
+            DESIGNER_FRAME_CELL,
+            CELL_BLACK,
+            [0.1, 0.11, 0.14, 1.0],
+        );
+        draw_custom_sprite(
+            b,
+            &game.designer.monster,
+            index,
+            fx,
+            DESIGNER_FRAME_Y,
+            DESIGNER_FRAME_CELL,
+            WHITE_F,
+        );
+    }
+    designer_button(
+        b,
+        DESIGNER_FRAME_ADD_X,
+        DESIGNER_FRAME_Y,
+        DESIGNER_FRAME_BUTTON_W,
+        DESIGNER_FRAME_CELL,
+        "+",
+        DesignerButtonStyle::Normal,
+        game.designer.button_hover == Some(DesignerAction::FrameAdd),
+        false,
+        true,
+    );
+    designer_button(
+        b,
+        DESIGNER_FRAME_DEL_X,
+        DESIGNER_FRAME_Y,
+        DESIGNER_FRAME_BUTTON_W,
+        DESIGNER_FRAME_CELL,
+        "x",
+        DesignerButtonStyle::Danger,
+        game.designer.button_hover == Some(DesignerAction::FrameDel),
+        false,
+        true,
+    );
+
+    let oy = DESIGNER_OPTION_Y;
+    draw_option_checkbox(b, DESIGNER_OPTION_X, oy, game.designer.monster.original);
+    b.text(
+        DESIGNER_OPTION_X + 18.0,
+        oy + 2.0,
+        0.8,
+        "ORIGINAL",
+        YELLOW_F,
+    );
+    let watabou_x = DESIGNER_OPTION_X + DESIGNER_CHECKBOX_STEP;
+    draw_option_checkbox(b, watabou_x, oy, game.designer.monster.watabou);
+    b.text(watabou_x + 18.0, oy + 2.0, 0.8, "WATABOU", YELLOW_F);
+    b.text(DESIGNER_SEVERITY_X, oy + 2.0, 0.8, "SEVERITY", YELLOW_F);
+    designer_button(
+        b,
+        DESIGNER_SEVERITY_LESS_X,
+        oy,
+        DESIGNER_SMALL_BUTTON,
+        DESIGNER_SMALL_BUTTON,
+        "<",
+        DesignerButtonStyle::Normal,
+        game.designer.option_hover == Some(DesignerOption::SeverityLess),
+        false,
+        true,
+    );
+    b.text(
+        DESIGNER_SEVERITY_LESS_X + DESIGNER_SMALL_BUTTON + 4.0,
+        oy + 3.0,
+        0.9,
+        &game.designer.monster.severity.to_string(),
+        WHITE_F,
+    );
+    designer_button(
+        b,
+        DESIGNER_SEVERITY_MORE_X,
+        oy,
+        DESIGNER_SMALL_BUTTON,
+        DESIGNER_SMALL_BUTTON,
+        ">",
+        DesignerButtonStyle::Normal,
+        game.designer.option_hover == Some(DesignerOption::SeverityMore),
+        false,
+        true,
+    );
+
     let x = DESIGNER_PANEL_X;
     let w = DESIGNER_PANEL_W;
     solid_panel(b, x, 8.0, w, 384.0);
@@ -1753,23 +2006,87 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     } else {
         game.designer.monster.name.clone()
     };
-    editor_panel_row(b, x, 32.0, w, "NAME", &name, game.designer.name_focus);
-    editor_panel_row(
+    let (nx, ny, nw, nh) = designer_action_rect(DesignerAction::Name);
+    designer_button(
         b,
-        x,
-        56.0,
-        w,
-        "BEHAVIOR",
+        nx,
+        ny,
+        nw,
+        nh,
+        &name,
+        DesignerButtonStyle::Field,
+        game.designer.button_hover == Some(DesignerAction::Name),
+        game.designer.name_focus,
+        true,
+    );
+    let (bx, by, bw, bh) = designer_action_rect(DesignerAction::Base);
+    designer_button(
+        b,
+        bx,
+        by,
+        bw,
+        bh,
         &format!(
             "< {} >",
             monster_behavior_name(game.designer.monster.base_kind)
         ),
+        DesignerButtonStyle::Normal,
+        game.designer.button_hover == Some(DesignerAction::Base),
         false,
+        true,
+    );
+    let (dx, dy, dw, dh) = designer_action_rect(DesignerAction::Delete);
+    let delete_enabled = game.designer.selected_path.is_some()
+        && game.designer.template_index >= BUILTIN_MONSTER_COUNT;
+    designer_button(
+        b,
+        dx,
+        dy,
+        dw,
+        dh,
+        "DELETE",
+        DesignerButtonStyle::Danger,
+        game.designer.button_hover == Some(DesignerAction::Delete),
+        delete_enabled,
+        delete_enabled,
+    );
+
+    b.text(DESIGNER_SPEED_X, DESIGNER_SPEED_Y, 0.8, "SPEED", YELLOW_F);
+    designer_button(
+        b,
+        DESIGNER_SPEED_LESS_X,
+        DESIGNER_SPEED_LESS_Y,
+        DESIGNER_SMALL_BUTTON,
+        DESIGNER_SMALL_BUTTON,
+        "<",
+        DesignerButtonStyle::Normal,
+        game.designer.option_hover == Some(DesignerOption::SpeedLess),
+        false,
+        true,
+    );
+    b.text(
+        DESIGNER_SPEED_LESS_X + DESIGNER_SMALL_BUTTON + 4.0,
+        DESIGNER_SPEED_LESS_Y + 3.0,
+        0.9,
+        &game.designer.monster.frame_speed.to_string(),
+        WHITE_F,
+    );
+    designer_button(
+        b,
+        DESIGNER_SPEED_MORE_X,
+        DESIGNER_SPEED_LESS_Y,
+        DESIGNER_SMALL_BUTTON,
+        DESIGNER_SMALL_BUTTON,
+        ">",
+        DesignerButtonStyle::Normal,
+        game.designer.option_hover == Some(DesignerOption::SpeedMore),
+        false,
+        true,
     );
 
     b.text_center(
         designer_palette_center_x(),
-        84.0,
+        96.0,
         0.9,
         "COLOR PALETTE",
         YELLOW_F,
@@ -1817,9 +2134,32 @@ fn draw_designer(game: &Game, b: &mut Batch) {
         }
     }
 
-    b.text(DESIGNER_PREVIEW_LABEL_X, 84.0, 0.9, "PREVIEW", YELLOW_F);
-    draw_custom_sprite(b, &game.designer.monster, 532.0, 104.0, 72.0, WHITE_F);
+    b.text(DESIGNER_PREVIEW_LABEL_X, 96.0, 0.9, "PREVIEW", YELLOW_F);
+    let preview_frame = game
+        .designer
+        .monster
+        .frame_index_at_time(game.designer.preview_time);
+    draw_custom_sprite(
+        b,
+        &game.designer.monster,
+        preview_frame,
+        532.0,
+        104.0,
+        72.0,
+        WHITE_F,
+    );
     panel_border(b, 532.0, 104.0, 72.0, 72.0);
+    b.text(
+        DESIGNER_SPEED_X,
+        156.0,
+        0.75,
+        &format!(
+            "{}/{}",
+            preview_frame + 1,
+            game.designer.monster.frame_count()
+        ),
+        LGRAY_F,
+    );
     b.text(
         DESIGNER_PREVIEW_LABEL_X,
         188.0,
@@ -1877,7 +2217,7 @@ fn draw_designer(game: &Game, b: &mut Batch) {
             CELL_BLACK,
             [0.08, 0.09, 0.12, 1.0],
         );
-        draw_custom_sprite(b, monster, tx, ty, DESIGNER_TEMPLATE_CELL, WHITE_F);
+        draw_custom_sprite(b, monster, 0, tx, ty, DESIGNER_TEMPLATE_CELL, WHITE_F);
     }
 
     let message = if game.designer.message.is_empty() {
@@ -1887,51 +2227,28 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     };
     b.text(x + 8.0, 262.0, 0.85, &message, CYAN_F);
 
-    editor_panel_row(
-        b,
-        x,
-        DESIGNER_BUTTON_Y,
-        w,
-        "SAVE",
-        "SAVE NEW MONSTER",
-        false,
-    );
-    editor_panel_row(
-        b,
-        x,
-        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP,
-        w,
-        "CLEAR",
-        "RESET ALL PIXELS",
-        false,
-    );
-    editor_panel_row(
-        b,
-        x,
-        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 2.0,
-        w,
-        "LOAD",
-        "LOAD NEXT SAVED",
-        false,
-    );
-    editor_panel_row(
-        b,
-        x,
-        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 3.0,
-        w,
-        "IMAGE",
-        "IMPORT FROM FILE",
-        false,
-    );
-    editor_panel_row(
-        b,
-        x,
-        DESIGNER_BUTTON_Y + DESIGNER_BUTTON_STEP * 4.0,
-        w,
-        "BACK",
-        "MAIN MENU",
-        false,
-    );
+    const COMMANDS: [(DesignerAction, &str, DesignerButtonStyle); 5] = [
+        (DesignerAction::Save, "SAVE", DesignerButtonStyle::Primary),
+        (DesignerAction::Clear, "CLEAR", DesignerButtonStyle::Danger),
+        (DesignerAction::Load, "LOAD", DesignerButtonStyle::Primary),
+        (DesignerAction::Image, "IMAGE", DesignerButtonStyle::Primary),
+        (DesignerAction::Back, "BACK", DesignerButtonStyle::Normal),
+    ];
+    for (action, text, style) in COMMANDS {
+        let (bx, by, bw, bh) = designer_action_rect(action);
+        designer_button(
+            b,
+            bx,
+            by,
+            bw,
+            bh,
+            text,
+            style,
+            game.designer.button_hover == Some(action),
+            false,
+            true,
+        );
+    }
     b.text(
         x + 8.0,
         384.0,
@@ -1941,8 +2258,8 @@ fn draw_designer(game: &Game, b: &mut Batch) {
     );
     b.text_center(
         designer_title_center_x(),
-        356.0,
-        0.85,
+        374.0,
+        0.8,
         "CLICK X TO ERASE",
         [0.72, 0.76, 0.82, 1.0],
     );
@@ -1951,7 +2268,7 @@ fn draw_designer(game: &Game, b: &mut Batch) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{DESIGNER_TEMPLATE_GAP, DESIGNER_TEMPLATE_Y};
+    use crate::game::{DESIGNER_OPTION_H, DESIGNER_TEMPLATE_GAP, DESIGNER_TEMPLATE_Y};
 
     #[test]
     fn editor_builds_a_canvas_and_toolbar() {
@@ -1968,7 +2285,11 @@ mod tests {
         let mut game = Game::new();
         game.open_designer();
         game.designer.monster.set(0, 0, 14);
-        game.designer.monster.set(15, 15, 15);
+        game.designer
+            .monster
+            .set(MONSTER_GRID - 1, MONSTER_GRID - 1, 15);
+        game.designer.monster.add_frame();
+        game.designer.preview_time = 0.2;
         let mut batch = Batch::default();
         build(&game, &mut batch);
         assert!(!batch.atlas.is_empty(), "designer drew no pixels");
@@ -1986,15 +2307,67 @@ mod tests {
             + (DESIGNER_TEMPLATE_ROWS - 1) as f32 * DESIGNER_TEMPLATE_GAP;
         assert!(grid_right <= VIRTUAL_W - 16.0, "templates run off screen");
         assert!(grid_bottom <= 262.0, "templates overlap the status line");
-        assert!(
-            grid_bottom < DESIGNER_BUTTON_Y,
-            "templates overlap the buttons"
-        );
         assert!(stride > DESIGNER_TEMPLATE_CELL);
-        let last_button_bottom = DESIGNER_BUTTON_Y + 4.0 * DESIGNER_BUTTON_STEP + 18.0;
+
+        let (_, action_y, _, action_h) = designer_action_rect(DesignerAction::Save);
+        assert_eq!(action_y, crate::game::DESIGNER_ACTION_ROW_Y);
         assert!(
-            last_button_bottom <= 376.0,
-            "the five action rows no longer fit: {last_button_bottom}"
+            grid_bottom < action_y,
+            "templates overlap the compact button row"
+        );
+
+        let (base_x, base_y, base_w, _) = designer_action_rect(DesignerAction::Base);
+        let (delete_x, delete_y, _, _) = designer_action_rect(DesignerAction::Delete);
+        assert_eq!(base_y, delete_y);
+        assert!(base_x + base_w < delete_x, "behavior and DELETE overlap");
+
+        const ACTIONS: [DesignerAction; 8] = [
+            DesignerAction::Name,
+            DesignerAction::Base,
+            DesignerAction::Delete,
+            DesignerAction::Save,
+            DesignerAction::Clear,
+            DesignerAction::Load,
+            DesignerAction::Image,
+            DesignerAction::Back,
+        ];
+        for action in ACTIONS {
+            let (x, y, w, h) = designer_action_rect(action);
+            assert!(
+                x >= DESIGNER_PANEL_X && x + w <= VIRTUAL_W,
+                "{action:?} runs outside the panel"
+            );
+            assert!(
+                y >= 20.0 && y + h <= 376.0,
+                "{action:?} runs outside the usable designer area"
+            );
+        }
+        assert!(action_y + action_h <= 376.0, "action row overlaps the hint");
+    }
+
+    #[test]
+    fn designer_option_row_fits_under_canvas_and_above_footer() {
+        let canvas_bottom = DESIGNER_CANVAS_Y + MONSTER_GRID as f32 * DESIGNER_PIXEL;
+        let frame_bottom = DESIGNER_FRAME_Y + DESIGNER_FRAME_CELL;
+        assert!(
+            DESIGNER_FRAME_Y >= canvas_bottom,
+            "frame thumbnails overlap the drawing canvas"
+        );
+        assert!(
+            DESIGNER_OPTION_Y >= frame_bottom,
+            "source options overlap the frame thumbnails"
+        );
+        assert!(
+            DESIGNER_FRAME_DEL_X + DESIGNER_FRAME_BUTTON_W <= DESIGNER_PANEL_X,
+            "frame buttons run into the settings panel"
+        );
+        assert!(
+            DESIGNER_OPTION_Y + DESIGNER_OPTION_H <= 374.0,
+            "source options overlap the bottom hint"
+        );
+        assert!(
+            DESIGNER_SEVERITY_MORE_X + 18.0 <= DESIGNER_PANEL_X,
+            "severity arrows run into the settings panel"
         );
     }
 
