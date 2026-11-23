@@ -42,6 +42,10 @@ pub struct Gfx {
 
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
+    /// Must come from the same `VkSurfaceFormatKHR` as `format`; using the
+    /// colour space of whichever format happened to be listed first is not a
+    /// valid swapchain combination on many Linux drivers.
+    color_space: vk::ColorSpaceKHR,
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
     image_views: Vec<vk::ImageView>,
@@ -98,7 +102,6 @@ impl Gfx {
             let mut exts =
                 ash_window::enumerate_required_extensions(window.display_handle()?.as_raw())?
                     .to_vec();
-            exts.push(ash::ext::debug_utils::NAME.as_ptr());
 
             let mut layer_names: Vec<*const c_char> = Vec::new();
             let validation = std::env::var("CATACOMB_VALIDATION").is_ok();
@@ -112,6 +115,18 @@ impl Gfx {
                     })
                 {
                     layer_names.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
+                }
+                // Debug utils is optional; asking for it on a driver that does
+                // not advertise it makes instance creation fail outright.
+                let has_debug_utils = entry
+                    .enumerate_instance_extension_properties(None)?
+                    .iter()
+                    .any(|e| {
+                        CStr::from_ptr(e.extension_name.as_ptr())
+                            == ash::ext::debug_utils::NAME
+                    });
+                if has_debug_utils {
+                    exts.push(ash::ext::debug_utils::NAME.as_ptr());
                 }
             }
 
@@ -135,10 +150,23 @@ impl Gfx {
             if devices.is_empty() {
                 return Err("no Vulkan device found".into());
             }
-            let mut chosen = None;
-            'outer: for pd in devices {
+            // Prefer real GPUs, but keep a software (lavapipe/llvmpipe) device
+            // as a fallback. Ubuntu systems running in a VM, over remote
+            // desktop or without a driver installed often only expose a CPU
+            // device; skipping it made the whole game fail to start there.
+            let rank = |t: vk::PhysicalDeviceType| match t {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+                vk::PhysicalDeviceType::CPU => 0,
+                _ => 1,
+            };
+            let mut chosen: Option<(vk::PhysicalDevice, u32, u8)> = None;
+            for pd in devices {
                 let props = instance.get_physical_device_properties(pd);
-                if props.device_type == vk::PhysicalDeviceType::CPU {
+                let device_rank = rank(props.device_type);
+                // A lower-ranked device cannot replace an already chosen one.
+                if chosen.is_some_and(|(_, _, best)| device_rank <= best) {
                     continue;
                 }
                 let qfps = instance.get_physical_device_queue_family_properties(pd);
@@ -147,12 +175,13 @@ impl Gfx {
                         .get_physical_device_surface_support(pd, i as u32, surface)
                         .unwrap_or(false);
                     if q.queue_flags.contains(vk::QueueFlags::GRAPHICS) && present {
-                        chosen = Some((pd, i as u32));
-                        break 'outer;
+                        chosen = Some((pd, i as u32, device_rank));
+                        break;
                     }
                 }
             }
-            let (physical, queue_family) = chosen.ok_or("no suitable graphics+present queue")?;
+            let (physical, queue_family, _) =
+                chosen.ok_or("no suitable graphics+present queue")?;
 
             let props = instance.get_physical_device_properties(physical);
             println!(
@@ -174,13 +203,18 @@ impl Gfx {
             let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
 
             // ---- texture data --------------------------------------------
-            let (format, _color_space) = {
+            // Keep the whole VkSurfaceFormatKHR pair. UNORM plus an sRGB
+            // colour space passes our already sRGB-encoded EGA bytes through
+            // unchanged; an SRGB *format* would encode them a second time and
+            // wash the palette out on drivers that only advertise that form.
+            let (format, color_space) = {
                 let formats =
                     surface_loader.get_physical_device_surface_formats(physical, surface)?;
                 let prefer = [
                     vk::Format::B8G8R8A8_UNORM,
                     vk::Format::R8G8B8A8_UNORM,
                     vk::Format::B8G8R8A8_SRGB,
+                    vk::Format::R8G8B8A8_SRGB,
                 ];
                 let mut picked = formats[0];
                 for p in prefer {
@@ -191,6 +225,9 @@ impl Gfx {
                 }
                 (picked.format, picked.color_space)
             };
+            if std::env::var_os("CATACOMB_DEBUG").is_some() {
+                println!("swapchain format: {format:?}, color space: {color_space:?}");
+            }
 
             let extent = {
                 let caps =
@@ -220,6 +257,7 @@ impl Gfx {
                 queue_family,
                 swapchain: vk::SwapchainKHR::null(),
                 format,
+                color_space,
                 extent,
                 images: Vec::new(),
                 image_views: Vec::new(),
@@ -263,8 +301,16 @@ impl Gfx {
             gfx.create_swapchain()?;
             gfx.create_commands();
             gfx.create_descriptors();
-            gfx.atlas_tex = gfx.upload_texture(atlas_px, atlas_size, atlas_size)?;
-            gfx.font_tex = gfx.upload_texture(font_px, font_w, font_h)?;
+            // If the surface only offers SRGB swapchains, sample our sRGB
+            // artwork through SRGB textures too so the hardware conversion is
+            // applied exactly once (on sample and again on presentation).
+            let srgb_textures = matches!(
+                format,
+                vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+            );
+            gfx.atlas_tex =
+                gfx.upload_texture(atlas_px, atlas_size, atlas_size, srgb_textures)?;
+            gfx.font_tex = gfx.upload_texture(font_px, font_w, font_h, srgb_textures)?;
             gfx.write_descriptors();
             gfx.create_pipeline();
             gfx.create_sync();
@@ -318,9 +364,6 @@ impl Gfx {
         let caps = self
             .surface_loader
             .get_physical_device_surface_capabilities(self.physical, self.surface)?;
-        let formats = self
-            .surface_loader
-            .get_physical_device_surface_formats(self.physical, self.surface)?;
         let present_modes = self
             .surface_loader
             .get_physical_device_surface_present_modes(self.physical, self.surface)?;
@@ -331,8 +374,25 @@ impl Gfx {
             vk::PresentModeKHR::FIFO
         };
 
+        // Drawing into an identity-transformed swapchain keeps the projection
+        // and mouse mapping valid even on rotated displays. Requesting the
+        // current transform instead would require rotating the vertices and
+        // swapping the framebuffer extent.
+        let pre_transform = if caps
+            .supported_transforms
+            .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            caps.current_transform
+        };
+
         let mut extent = self.extent;
-        if caps.current_extent.width != u32::MAX {
+        // `current_extent` is expressed in the current transform's orientation;
+        // when we deliberately request IDENTITY it can be the wrong way round.
+        if caps.current_extent.width != u32::MAX
+            && pre_transform == caps.current_transform
+        {
             extent = caps.current_extent;
         }
         extent.width = extent
@@ -349,25 +409,36 @@ impl Gfx {
         if caps.max_image_count > 0 && count > caps.max_image_count {
             count = caps.max_image_count;
         }
+        // The alpha field is a single flag, not a bitmask of every mode the
+        // surface supports. Passing the whole mask is rejected by some drivers.
         let composite = if caps
             .supported_composite_alpha
             .contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
         {
             vk::CompositeAlphaFlagsKHR::OPAQUE
+        } else if caps
+            .supported_composite_alpha
+            .contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED)
+        {
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+        } else if caps
+            .supported_composite_alpha
+            .contains(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
+        {
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
         } else {
-            caps.supported_composite_alpha
+            vk::CompositeAlphaFlagsKHR::INHERIT
         };
-
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
             .image_format(self.format)
-            .image_color_space(formats[0].color_space)
+            .image_color_space(self.color_space)
             .image_extent(extent)
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(caps.current_transform)
+            .pre_transform(pre_transform)
             .composite_alpha(composite)
             .present_mode(present_mode)
             .clipped(true)
@@ -596,6 +667,15 @@ impl Gfx {
 
     // -- memory helpers -----------------------------------------------------
 
+    /// Every `DynBuffer` created by `create_buffer` is persistently mapped.
+    /// Vulkan requires memory to be unmapped before it is freed; drivers that
+    /// enforce this crash at shutdown when the mapping is left open.
+    unsafe fn destroy_dyn_buffer(&self, b: &DynBuffer) {
+        self.device.unmap_memory(b.memory);
+        self.device.destroy_buffer(b.buffer, None);
+        self.device.free_memory(b.memory, None);
+    }
+
     unsafe fn find_memory_type(&self, filter: u32, flags: vk::MemoryPropertyFlags) -> u32 {
         let props = self
             .instance
@@ -617,8 +697,14 @@ impl Gfx {
         pixels: &[u8],
         w: u32,
         h: u32,
+        srgb: bool,
     ) -> Result<Texture, Box<dyn std::error::Error>> {
         let size = (w * h * 4) as vk::DeviceSize;
+        let tex_format = if srgb {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
         let staging = self.create_buffer(
             size,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -630,7 +716,7 @@ impl Gfx {
 
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(tex_format)
             .extent(vk::Extent3D {
                 width: w,
                 height: h,
@@ -722,7 +808,7 @@ impl Gfx {
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(tex_format)
             .subresource_range(color_subresource());
         let view = self.device.create_image_view(&view_info, None)?;
         Ok(Texture {
@@ -885,9 +971,7 @@ impl Gfx {
                 .expect("vertex buffer"),
             );
         } else if self.vbufs[self.frame].size < bytes {
-            self.device
-                .destroy_buffer(self.vbufs[self.frame].buffer, None);
-            self.device.free_memory(self.vbufs[self.frame].memory, None);
+            self.destroy_dyn_buffer(&self.vbufs[self.frame]);
             self.vbufs[self.frame] = self
                 .create_buffer(
                     (bytes * 2) as vk::DeviceSize,
@@ -986,8 +1070,7 @@ impl Gfx {
             };
             if needs_new {
                 if let Some(old) = self.capture_buf.take() {
-                    self.device.destroy_buffer(old.buffer, None);
-                    self.device.free_memory(old.memory, None);
+                    self.destroy_dyn_buffer(&old);
                 }
                 self.capture_buf = Some(
                     self.create_buffer(
@@ -1157,12 +1240,10 @@ impl Drop for Gfx {
                 self.device.destroy_fence(*f, None);
             }
             for b in &self.vbufs {
-                self.device.destroy_buffer(b.buffer, None);
-                self.device.free_memory(b.memory, None);
+                self.destroy_dyn_buffer(b);
             }
             if let Some(b) = &self.capture_buf {
-                self.device.destroy_buffer(b.buffer, None);
-                self.device.free_memory(b.memory, None);
+                self.destroy_dyn_buffer(b);
             }
             for fb in &self.framebuffers {
                 self.device.destroy_framebuffer(*fb, None);

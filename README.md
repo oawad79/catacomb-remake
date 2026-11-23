@@ -40,7 +40,7 @@ only when its pool is empty.
 | P / Space | Drink a healing potion |
 | B | Cast the bolt spell |
 | N / Enter | Cast the nuke spell (also confirms menus) |
-| F11 | Toggle fullscreen |
+| F11 | Toggle borderless fullscreen (also hides/restores window decorations on Linux) |
 | Esc | Return to the splash (main menu), ask before returning to the menu (during play), or ask before exiting (on the splash) |
 | Any key / mouse click (splash) | Dismiss the splash and show the main menu; Esc opens the exit confirmation |
 | Up / Down (title) | Select a menu row |
@@ -464,5 +464,10 @@ Set these environment variables before running for reproducible captures:
 | `CATACOMB_DUMP_ART=dir` | Dump the generated atlas/font as PPM and exit |
 | `CATACOMB_DUMP_QUADS=file` | Write the frame-89 draw list as text |
 | `CATACOMB_MUTE=1` | Disable audio output |
+| `CATACOMB_VALIDATION=1` | Enable the Vulkan validation layer when available (prints swapchain/pipeline diagnostics; useful on Linux) |
+
+If no hardware Vulkan driver is available, the renderer falls back to a CPU
+driver such as Mesa's lavapipe/llvmpipe instead of refusing to start. A plain
+`cargo run --release` still prefers discrete, then integrated, GPUs.
 
 Run the test suite with `cargo test`.

@@ -72,8 +72,11 @@ fn input_activity(input: &game::Input) -> bool {
 }
 
 struct State {
-    window: Arc<Window>,
+    // Fields are dropped in declaration order. `Gfx` owns a Vulkan surface
+    // created from the window, so it must be destroyed before the window;
+    // otherwise Linux drivers can dereference a dead native handle on exit.
     gfx: gfx::Gfx,
+    window: Arc<Window>,
     game: game::Game,
     batch: render::Batch,
     audio: Option<audio::Audio>,
@@ -81,6 +84,10 @@ struct State {
     held: Held,
     edges: Edges,
     fullscreen: bool,
+    /// Decoration state to restore when leaving fullscreen. Some Linux WMs
+    /// keep drawing borders for a borderless fullscreen window unless
+    /// decorations are explicitly disabled too.
+    decorated_before_fullscreen: bool,
     /// Advance the simulation by a fixed step instead of wall-clock time.
     /// Screenshot runs and headless checks want deterministic frames.
     fixed_step: bool,
@@ -113,14 +120,15 @@ impl State {
         let atlas = art::build_atlas();
         let font = art::build_font();
         if let Ok(dir) = std::env::var("CATACOMB_DUMP_ART") {
+            let dir = PathBuf::from(dir);
             let _ = art::dump_ppm(
-                &format!("{dir}\\atlas.ppm"),
+                &dir.join("atlas.ppm").to_string_lossy(),
                 &atlas.texture,
                 art::ATLAS_SIZE,
                 art::ATLAS_SIZE,
             );
             let _ = art::dump_ppm(
-                &format!("{dir}\\font.ppm"),
+                &dir.join("font.ppm").to_string_lossy(),
                 &font.texture,
                 font.width,
                 font.height,
@@ -206,6 +214,7 @@ impl State {
             held: Held::default(),
             edges: Edges::default(),
             fullscreen: false,
+            decorated_before_fullscreen: true,
             fixed_step,
             demo,
             idle: 0.0,
@@ -224,12 +233,21 @@ impl State {
         }
         if let Key::Named(NamedKey::F11) = event.logical_key {
             if pressed && !event.repeat {
-                self.fullscreen = !self.fullscreen;
-                self.window.set_fullscreen(if self.fullscreen {
-                    Some(Fullscreen::Borderless(None))
+                if self.fullscreen {
+                    self.window.set_fullscreen(None);
+                    self.window
+                        .set_decorations(self.decorated_before_fullscreen);
                 } else {
-                    None
-                });
+                    self.decorated_before_fullscreen = self.window.is_decorated();
+                    // Borderless fullscreen alone is not enough on every Linux
+                    // WM: some keep the server- or client-side border when only
+                    // the fullscreen state changes. Disable decorations as
+                    // well, then restore them when leaving fullscreen.
+                    self.window.set_decorations(false);
+                    self.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                self.fullscreen = !self.fullscreen;
             }
             return;
         }
