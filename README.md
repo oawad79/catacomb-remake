@@ -66,8 +66,9 @@ only when its pool is empty.
 | Drop an image file (designer) | Import it directly into the currently selected 64x64 frame |
 | Enter (designer) | Save the current monster |
 | SOUND row (title / designer) | Open the PC-speaker sound generator |
-| Name / note-score rows (generator) | Focus the text row; type to edit it |
-| Up / Down (generator) | Select an original or saved sound from the list |
+| PRESET / PITCH / LENGTH (generator) | Pick a friendly preset, then tweak pitch and length without knowing note names |
+| APPLY / Name / Advanced score (generator) | Build the preset into the draft, rename it, or edit raw note/divisor score |
+| Up / Down (generator) | Select an original, preset, or saved sound from the list |
 | Left / Right (generator) | Lower/raise the focused priority or tick count |
 | PREVIEW / SAVE / ASSIGN / DELETE (generator) | Hear the draft, store it as a new sound, attach it to the monster, or remove a saved sound |
 | Enter (generator) | Save the current sound draft |
@@ -156,8 +157,8 @@ ORIGINAL adds it automatically to bundled original levels, and WATABOU adds it
 to levels drawn from the Watabou pool. Both may be checked. Spawns are injected
 into the freshly loaded in-memory level, so the shipped JSON assets are never
 rewritten. The `SEVERITY < >` control next to them sets a 1..5 rank: higher
-severity means more contact damage, faster movement, a larger collision
-footprint, a larger rendered sprite, and more injected spawns. These settings
+severity means more hit points, more contact damage, faster movement, a larger
+collision footprint, a larger rendered sprite, and more injected spawns. These settings
 are stored in the monster's JSON file alongside its artwork and behaviour.
 
 Click NAME and type to rename the monster (Enter saves), click BEHAVIOR to cycle
@@ -166,12 +167,12 @@ and footprint, and click SOUND to open the generator. The generator can assign
 separate sounds for DETECT (monster sees the player), CHASE (monster starts
 running after the player), HIT (monster hits the player), or SIGNATURE (legacy
 attack/hit voice). Empty state slots fall back to the original event sound.
-Click LOAD to cycle through previously saved sprites. To start
-a new monster from an original game sprite or an existing saved one, click its
-thumbnail in TEMPLATES: its animation frames (up to eight), behaviour, source
-flags and severity are copied into the canvas under a `*_COPY` name, while the
-template itself stays untouched. Larger originals are sampled down to the 64x64
-designer grid. IMAGE opens a native file dialog (PNG, JPEG, BMP, GIF, TGA, WebP
+Click LOAD to cycle through previously saved sprites. Clicking an original
+monster template copies it into the canvas under a `*_COPY` name so you can save a
+new variant. Clicking a saved custom monster template loads it for editing; change
+its configs/art and click SAVE to update that selected monster. Larger originals
+are sampled down to the 64x64 designer grid. IMAGE opens a native file dialog (PNG,
+JPEG, BMP, GIF, TGA, WebP
 and PNM); you can also drag an image file onto the window. Imports replace the
 currently selected frame, leaving the name, behaviour, source flags, severity,
 speed and other frames intact; a spritesheet fills that frame and the following
@@ -180,26 +181,35 @@ of 64 are sliced into 64x64 cells from left to right and top to bottom; other
 images become one frame scaled to 64x64. Resampling is nearest-neighbour and
 every pixel maps to the nearest EGA colour. Transparent pixels stay empty, and a
 flat, uniform corner colour is also treated as a background so JPEG/BMP sprites
-work without an alpha channel. SAVE writes a fresh version-3 JSON file under
-`assets/custom/monsters/` and never overwrites an existing file; the new monster
-is immediately available as an editor brush and in the template grid, up to 16
-at a time. Older files still load: version-1 16x16 pixels expand 4x and version-2
-32x32 frames expand 2x into the current grid. They are only written as version 3
-when saved under a new name. Saved monsters use the same EGA colours as the
+work without an alpha channel. Clicking a saved custom monster template loads it
+for editing; SAVE then updates that selected monster file. New monsters (or copies
+from original templates) are saved as fresh version-3 JSON files under
+`assets/custom/monsters/` without overwriting existing files. The new or updated
+monster is immediately available as an editor brush and in the template grid, up to
+16 at a time. Older files still load: version-1 16x16 pixels expand 4x and
+version-2 32x32 frames expand 2x into the current grid. They are written as
+version 3 when saved. Saved monsters use the same EGA colours as the
 original artwork and keep transparent pixels empty, so the level floor shows
 through them.
 
 The SOUND generator uses the same flat text controls. Its left side draws the
 current divisor stream as a pitch waveform; its right side lists the 18 original
-`SOUNDS.CAT` effects followed by any saved custom sounds. Clicking a row loads it
-into the draft (originals are read-only templates), and PREVIEW plays the draft
-without writing a file. A sound is authored as a note list such as
-`A4:4, -:2, C#5:8, 1804:2`: note names are equal-tempered (with `#`/`b`), `-`, `R`
-or `REST` is silence, a bare number is a raw PIT divisor, and the number after `:`
-repeats that step. The generator compiles each step into a 16-bit 8253 divisor
-(`1,193,182 / frequency` Hz) and appends the original `65535` end marker. PRIORITY
-defaults to 128 and ranges to 255; a higher-priority sound interrupts a quieter
-one, while TICKS PER DIVISOR (1..8) controls how long each divisor is held.
+`SOUNDS.CAT` effects, friendly PC-speaker presets (including DOOM-style inspired
+approximations, not original Doom audio assets), and any saved custom sounds.
+Clicking a row loads it into the draft (originals and presets are read-only
+templates until saved as a custom sound), and PREVIEW plays the draft without
+writing a file.
+
+For users who do not know note names, the EASY PRESET row provides ready-made
+game sounds. Pick a preset, adjust PITCH and LENGTH, and click APPLY to build a
+draft you can preview, rename, save, or assign. Advanced users can still edit the
+raw score directly, such as `A4:4, -:2, C#5:8, 1804:2`: note names are
+equal-tempered (with `#`/`b`), `-`, `R` or `REST` is silence, a bare number is a
+raw PIT divisor, and the number after `:` repeats that step. The generator
+compiles each step into a 16-bit 8253 divisor (`1,193,182 / frequency` Hz) and
+appends the original `65535` end marker. PRIORITY defaults to 128 and ranges to
+255; a higher-priority sound interrupts a quieter one, while TICKS PER DIVISOR
+(1..8) controls how long each divisor is held.
 
 SAVE writes a fresh version-1 file under `assets/custom/sounds/` and never
 overwrites an existing name (`NAME_2.json`, `NAME_3.json`, …). A file is small and
@@ -212,12 +222,13 @@ human-readable:
 
 When the generator is opened from the monster designer, use TARGET to choose which
 monster slot to edit: DETECT, CHASE, HIT, or SIGNATURE. SAVE assigns the new sound
-to the selected target, and ASSIGN can attach any selected original or saved sound
-instead. The monster JSON stores the legacy `sound`/`custom_sound` fields plus
-optional per-state fields (`detect_*`, `chase_*`, `hit_*`), so assigned voices
-survive saving and reloading. If a state slot is empty, the game uses the original
-event sound for that state. DELETE removes one exact saved sound file; original
-sound rows cannot be deleted.
+to the selected target, and ASSIGN can attach any selected original or saved custom
+sound. Presets are templates: preview them, APPLY/tweak them, then SAVE to create a
+custom sound before assigning. The monster JSON stores the legacy `sound`/`custom_sound`
+fields plus optional per-state fields (`detect_*`, `chase_*`, `hit_*`), so assigned
+voices survive saving and reloading. If a state slot is empty, the game uses the
+original event sound for that state. DELETE removes one exact saved sound file;
+original and preset rows cannot be deleted.
 
 Draw custom creatures facing right: during play the renderer mirrors the frame
 whenever the monster steps west, so left and right movement visibly turn the

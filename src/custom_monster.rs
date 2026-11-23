@@ -183,7 +183,7 @@ pub struct CustomMonster {
     pub original: bool,
     /// Auto-add this monster to levels loaded from the Watabou pool.
     pub watabou: bool,
-    /// 1..=5. Higher severity means stronger, faster, larger, and more spawns.
+    /// 1..=5. Higher severity means tougher, stronger, faster, larger, and more spawns.
     pub severity: u8,
     /// Fallback index into the original `SOUNDS.CAT` effects. Used when no
     /// generated sound id is set.
@@ -599,7 +599,7 @@ fn color_distance(pixel: &[u8; 4], palette: &Rgba) -> u32 {
     (dr * dr * 3 + dg * dg * 6 + db * db * 2) as u32
 }
 
-fn monster_dir() -> PathBuf {
+pub fn monster_dir() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_default()
         .join("assets")
@@ -705,6 +705,22 @@ pub fn save_custom_monster(monster: &CustomMonster) -> Result<PathBuf, String> {
         .map_err(|e| format!("failed to encode monster: {e}"))?;
     std::fs::write(&path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Update an existing custom monster file in place. The path must be inside the
+/// custom monster directory.
+pub fn update_custom_monster(path: &Path, monster: &CustomMonster) -> Result<PathBuf, String> {
+    let dir = monster_dir();
+    if path.parent() != Some(dir.as_path()) {
+        return Err("refusing to update outside the custom monster folder".to_string());
+    }
+    if !path.exists() {
+        return Err(format!("custom monster file missing: {}", path.display()));
+    }
+    let json = serde_json::to_string_pretty(&monster.to_value())
+        .map_err(|e| format!("failed to encode monster: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -955,6 +971,30 @@ mod tests {
         assert_eq!(back.severity, 5);
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
+    }
+
+    #[test]
+    fn update_custom_monster_overwrites_selected_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "MONSTER_UPDATE_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut monster = CustomMonster::blank(&name);
+        monster.set(1, 1, 15);
+        let path = save_custom_monster(&monster).unwrap();
+        monster.name = format!("{name}_EDITED");
+        monster.set(2, 2, 9);
+        monster.severity = 4;
+        let updated = update_custom_monster(&path, &monster).unwrap();
+        assert_eq!(updated, path);
+        let back = CustomMonster::from_json(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.name, format!("{name}_EDITED"));
+        assert_eq!(back.get(2, 2), 9);
+        assert_eq!(back.severity, 4);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

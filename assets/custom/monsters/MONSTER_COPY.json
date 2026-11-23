@@ -145,7 +145,7 @@
   "hit_sound": null,
   "name": "MONSTER_COPY",
   "original": true,
-  "severity": 3,
+  "severity": 5,
   "sound": 6,
   "version": 3,
   "watabou": true

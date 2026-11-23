@@ -26,6 +26,105 @@ pub const MAX_SAMPLES: u8 = 8;
 /// Placeholder score shown when the generator opens with a blank draft.
 pub const DEFAULT_SCORE: &str = "A4:4, -:2, C5:8";
 
+#[derive(Clone, Copy, Debug)]
+pub struct SoundPreset {
+    pub name: &'static str,
+    /// Short description shown in the friendly generator.
+    pub hint: &'static str,
+    pub score: &'static str,
+    pub priority: u8,
+    pub samples: u8,
+}
+
+/// Built-in templates. "DOOM-STYLE" entries are PC-speaker approximations
+/// inspired by classic FPS effects; they are not original Doom audio assets.
+pub const PRESETS: &[SoundPreset] = &[
+    SoundPreset {
+        name: "PICKUP",
+        hint: "SHORT HAPPY CHIME",
+        score: "C5:2, E5:2, G5:3, C6:4",
+        priority: 128,
+        samples: 1,
+    },
+    SoundPreset {
+        name: "POWERUP",
+        hint: "RISING REWARD",
+        score: "C4:2, E4:2, G4:2, C5:2, E5:2, G5:4",
+        priority: 140,
+        samples: 1,
+    },
+    SoundPreset {
+        name: "LASER",
+        hint: "FAST DOWN SWEEP",
+        score: "C7:1, B6:1, A6:1, G6:1, F6:1, E6:1, D6:2, C6:3",
+        priority: 150,
+        samples: 1,
+    },
+    SoundPreset {
+        name: "HIT",
+        hint: "SHORT PUNCH",
+        score: "G3:1, C3:1, F2:2, -:1",
+        priority: 160,
+        samples: 1,
+    },
+    SoundPreset {
+        name: "EXPLOSION",
+        hint: "LOW RUMBLE",
+        score: "C2:2, D#2:2, G1:2, A#1:2, C2:3, G1:4, -:2",
+        priority: 180,
+        samples: 2,
+    },
+    SoundPreset {
+        name: "ALERT",
+        hint: "TWO-TONE WARNING",
+        score: "A5:2, -:1, A5:2, -:1, E6:4",
+        priority: 170,
+        samples: 1,
+    },
+    SoundPreset {
+        name: "DOOR",
+        hint: "MECHANICAL SLIDE",
+        score: "D2:2, F2:2, A2:2, C3:2, A2:2, F2:2, D2:3",
+        priority: 120,
+        samples: 2,
+    },
+    SoundPreset {
+        name: "MONSTER",
+        hint: "LOW GROWL",
+        score: "D2:2, F2:1, D2:2, A#1:2, G1:4",
+        priority: 150,
+        samples: 2,
+    },
+    SoundPreset {
+        name: "DOOM-STYLE SHOT",
+        hint: "INSPIRED PC SPEAKER, NOT DOOM AUDIO",
+        score: "C6:1, G5:1, D4:1, G2:2, C2:3, -:1",
+        priority: 190,
+        samples: 1,
+    },
+    SoundPreset {
+        name: "DOOM-STYLE DOOR",
+        hint: "INSPIRED PC SPEAKER, NOT DOOM AUDIO",
+        score: "A1:2, C2:2, D2:2, F2:3, D2:2, C2:2, A1:4",
+        priority: 130,
+        samples: 2,
+    },
+    SoundPreset {
+        name: "DOOM-STYLE IMP",
+        hint: "INSPIRED PC SPEAKER, NOT DOOM AUDIO",
+        score: "E3:1, G3:1, C4:2, A#2:1, G2:2, D2:3, -:1",
+        priority: 170,
+        samples: 2,
+    },
+    SoundPreset {
+        name: "DOOM-STYLE PICKUP",
+        hint: "INSPIRED PC SPEAKER, NOT DOOM AUDIO",
+        score: "G4:1, C5:1, E5:1, G5:2, C6:3",
+        priority: 140,
+        samples: 1,
+    },
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomSoundFile {
     /// Stable uppercase file stem. This is what a monster stores in its JSON.
@@ -273,6 +372,79 @@ pub fn compile_score(score: &str) -> Result<Vec<u16>, String> {
     Ok(data)
 }
 
+fn transpose_note(note: &str, semitones: i8) -> String {
+    let token = note.trim().to_ascii_uppercase();
+    if token == "-" || token == "R" || token == "REST" {
+        return "-".to_string();
+    }
+    if token.parse::<u16>().is_ok() {
+        if let Ok(divisor) = token.parse::<i32>() {
+            let shifted = (divisor as f32 / 2.0f32.powf(semitones as f32 / 12.0))
+                .round()
+                .clamp(1.0, 65534.0) as u16;
+            return shifted.to_string();
+        }
+        return token;
+    }
+    let bytes = token.as_bytes();
+    let Some((&head, tail)) = bytes.split_first() else {
+        return note.to_string();
+    };
+    let base = match head {
+        b'C' => 0,
+        b'D' => 2,
+        b'E' => 4,
+        b'F' => 5,
+        b'G' => 7,
+        b'A' => 9,
+        b'B' => 11,
+        _ => return note.to_string(),
+    };
+    let mut index = 0usize;
+    let mut pitch = base;
+    if let Some(&acc) = tail.get(index) {
+        if acc == b'#' || acc == b'B' {
+            pitch += if acc == b'#' { 1 } else { -1 };
+            index += 1;
+        }
+    }
+    let octave_str = &token[1 + index..];
+    let Ok(octave) = octave_str.parse::<i32>() else {
+        return note.to_string();
+    };
+    let midi = ((octave + 1) * 12 + pitch + semitones as i32).clamp(24, 108);
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    format!("{}{}", NAMES[(midi.rem_euclid(12)) as usize], midi / 12 - 1)
+}
+
+/// Build a friendly preset score, transposed and stretched for the simple UI.
+pub fn preset_score(preset: &SoundPreset, pitch: i8, length: u8) -> String {
+    let length = length.clamp(1, 8) as usize;
+    let mut out = Vec::new();
+    for token in preset.score.split(|c: char| c == ',' || c.is_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let (note, duration) = match token.split_once(':') {
+            Some((note, count)) => (
+                note,
+                count.parse::<usize>().unwrap_or(1).clamp(1, MAX_DURATION),
+            ),
+            None => (token, 1),
+        };
+        let note = transpose_note(note, pitch);
+        let duration = (duration * length).clamp(1, MAX_DURATION);
+        if duration == 1 {
+            out.push(note);
+        } else {
+            out.push(format!("{note}:{duration}"));
+        }
+    }
+    out.join(", ")
+}
+
 fn divisor_note(divisor: u16) -> String {
     if divisor == 0 {
         return "-".to_string();
@@ -381,5 +553,32 @@ mod tests {
         assert_eq!(back.data, sound.data);
         assert_eq!(delete_custom_sound_path(&first.path).unwrap(), title);
         assert_eq!(delete_custom_sound_path(&second.path).unwrap(), title);
+    }
+
+    #[test]
+    fn presets_are_available_and_compile() {
+        assert!(!PRESETS.is_empty());
+        assert!(
+            PRESETS.iter().any(|p| p.name.contains("DOOM-STYLE")),
+            "expected Doom-style inspired presets"
+        );
+        for preset in PRESETS {
+            let score = preset_score(preset, 0, 1);
+            let data = compile_score(&score).expect("preset score should compile");
+            assert_eq!(*data.last().unwrap(), u16::MAX);
+            assert!(preset.hint.contains("INSPIRED") || !preset.name.contains("DOOM-STYLE"));
+        }
+    }
+
+    #[test]
+    fn preset_pitch_and_length_change_score() {
+        let preset = &PRESETS[0];
+        let base = preset_score(preset, 0, 1);
+        let pitched = preset_score(preset, 2, 1);
+        let longer = preset_score(preset, 0, 2);
+        assert_ne!(base, pitched);
+        assert_ne!(base, longer);
+        assert!(compile_score(&pitched).is_ok());
+        assert!(compile_score(&longer).is_ok());
     }
 }

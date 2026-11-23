@@ -286,10 +286,13 @@ pub const SOUND_LIST_Y: f32 = 52.0;
 pub const SOUND_LIST_ROW_H: f32 = 16.0;
 pub const SOUND_LIST_ROWS: usize = 13;
 pub const SOUND_FIELD_X: f32 = 16.0;
-pub const SOUND_NAME_Y: f32 = 178.0;
-pub const SOUND_SCORE_Y: f32 = 202.0;
-pub const SOUND_PRIORITY_Y: f32 = 226.0;
-pub const SOUND_SAMPLES_Y: f32 = 246.0;
+pub const SOUND_NAME_Y: f32 = 172.0;
+pub const SOUND_PRESET_Y: f32 = 192.0;
+pub const SOUND_PITCH_Y: f32 = 220.0;
+pub const SOUND_LENGTH_Y: f32 = 220.0;
+pub const SOUND_SCORE_Y: f32 = 244.0;
+pub const SOUND_PRIORITY_Y: f32 = 268.0;
+pub const SOUND_SAMPLES_Y: f32 = 288.0;
 pub const SOUND_FIELD_W: f32 = 356.0;
 pub const SOUND_ACTION_Y: f32 = 340.0;
 pub const SOUND_ACTION_H: f32 = 12.0;
@@ -343,6 +346,13 @@ pub enum DesignerOption {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SoundAction {
     Name,
+    PresetLess,
+    PresetMore,
+    ApplyPreset,
+    PitchLess,
+    PitchMore,
+    LengthLess,
+    LengthMore,
     Score,
     PriorityLess,
     PriorityMore,
@@ -686,6 +696,13 @@ pub fn designer_action_at(x: f32, y: f32) -> Option<DesignerAction> {
 pub fn sound_control_rect(action: SoundAction) -> (f32, f32, f32, f32) {
     match action {
         SoundAction::Name => (SOUND_FIELD_X, SOUND_NAME_Y, SOUND_FIELD_W, SOUND_ACTION_H),
+        SoundAction::PresetLess => (SOUND_FIELD_X + 54.0, SOUND_PRESET_Y, 12.0, SOUND_ACTION_H),
+        SoundAction::PresetMore => (SOUND_FIELD_X + 250.0, SOUND_PRESET_Y, 12.0, SOUND_ACTION_H),
+        SoundAction::ApplyPreset => (SOUND_FIELD_X + 270.0, SOUND_PRESET_Y, 56.0, SOUND_ACTION_H),
+        SoundAction::PitchLess => (SOUND_FIELD_X + 54.0, SOUND_PITCH_Y, 12.0, SOUND_ACTION_H),
+        SoundAction::PitchMore => (SOUND_FIELD_X + 96.0, SOUND_PITCH_Y, 12.0, SOUND_ACTION_H),
+        SoundAction::LengthLess => (SOUND_FIELD_X + 196.0, SOUND_LENGTH_Y, 12.0, SOUND_ACTION_H),
+        SoundAction::LengthMore => (SOUND_FIELD_X + 238.0, SOUND_LENGTH_Y, 12.0, SOUND_ACTION_H),
         SoundAction::Score => (SOUND_FIELD_X, SOUND_SCORE_Y, SOUND_FIELD_W, SOUND_ACTION_H),
         SoundAction::PriorityLess => (
             SOUND_FIELD_X + 92.0,
@@ -733,8 +750,15 @@ pub fn sound_control_rect(action: SoundAction) -> (f32, f32, f32, f32) {
 
 /// Sound-generator control under a virtual position.
 pub fn sound_control_at(x: f32, y: f32) -> Option<SoundAction> {
-    const ACTIONS: [SoundAction; 12] = [
+    const ACTIONS: [SoundAction; 19] = [
         SoundAction::Name,
+        SoundAction::PresetLess,
+        SoundAction::PresetMore,
+        SoundAction::ApplyPreset,
+        SoundAction::PitchLess,
+        SoundAction::PitchMore,
+        SoundAction::LengthLess,
+        SoundAction::LengthMore,
         SoundAction::Score,
         SoundAction::PriorityLess,
         SoundAction::PriorityMore,
@@ -1044,6 +1068,10 @@ pub struct SoundDesignerState {
     pub selection: usize,
     pub hover: Option<SoundAction>,
     pub hover_row: Option<usize>,
+    /// Friendly preset selected in the simple generator.
+    pub preset: usize,
+    pub pitch: i8,
+    pub length: u8,
     /// Which monster sound slot ASSIGN writes when opened from the designer.
     pub target: SoundTarget,
     /// Opening from MONSTER lets SAVE/ASSIGN write back to `game.designer`.
@@ -1069,9 +1097,12 @@ impl SoundDesignerState {
             selection: Sfx::TagMon as usize,
             hover: None,
             hover_row: None,
+            preset: 0,
+            pitch: 0,
+            length: 4,
             target: SoundTarget::Detect,
             return_to_designer: false,
-            message: "TYPE A SCORE  A4:4, -:2, C5:8".to_string(),
+            message: "PICK A PRESET OR TYPE A SCORE".to_string(),
         }
     }
 }
@@ -1199,8 +1230,8 @@ impl Monster {
     }
 
     /// Same behaviour as `new`, but with a player-drawn sprite and its
-    /// designer severity attached. Severity scales damage, movement and body
-    /// size while the underlying original behaviour is kept intact.
+    /// designer severity attached. Severity scales hit points, damage, movement
+    /// and body size while the underlying original behaviour is kept intact.
     fn with_custom(kind: u8, x: f32, y: f32, custom: Option<u8>, severity: u8) -> Monster {
         // (hit points, action probability / 256, contact damage, points)
         let (hp, prob, damage, score) = match kind {
@@ -1215,9 +1246,11 @@ impl Monster {
         };
         let severity = custom_monster::clamp_severity(severity);
         let size = monster_footprint(kind, severity);
+        let scale = 1.0 + (severity as f32 - 1.0) * 0.5;
+        let hp = ((hp as f32) * scale).ceil() as i32;
         // 1, 1.5, 2, 2.5, 3 times the original contact damage; turrets stay
         // harmless to touch because they only shoot.
-        let damage = damage * (1.0 + (severity as f32 - 1.0) * 0.5);
+        let damage = damage * scale;
         let speed =
             prob as f32 / 256.0 * SOURCE_HZ * MOVE_SCALE * (1.0 + (severity as f32 - 1.0) * 0.12);
         // The source fires from `gargthink`/`dragonthink` about every 0.35s /
@@ -2606,7 +2639,15 @@ impl Game {
             self.designer.message = "DRAW SOMETHING FIRST".to_string();
             return;
         }
-        match custom_monster::save_custom_monster(&self.designer.monster) {
+        let existing = self.designer.selected_path.clone().filter(|path| {
+            path.exists() && path.parent() == Some(custom_monster::monster_dir().as_path())
+        });
+        let result = if let Some(path) = existing.as_deref() {
+            custom_monster::update_custom_monster(path, &self.designer.monster)
+        } else {
+            custom_monster::save_custom_monster(&self.designer.monster)
+        };
+        match result {
             Ok(path) => {
                 let stem = path
                     .file_stem()
@@ -2615,8 +2656,6 @@ impl Game {
                     .to_string();
                 let entries = custom_monster::custom_monster_entries();
                 self.custom_monsters = entries.iter().map(|(_, monster)| monster.clone()).collect();
-                // A non-overwriting name can sort before older files, so find
-                // the new file by path instead of assuming it is last.
                 let custom_index = entries
                     .iter()
                     .position(|(entry_path, _)| entry_path == &path)
@@ -2629,8 +2668,13 @@ impl Game {
                     .frame_index
                     .min(self.designer.monster.frame_count() - 1);
                 self.designer.name_focus = false;
+                let action = if existing.is_some() {
+                    "UPDATED"
+                } else {
+                    "SAVED"
+                };
                 self.designer.message = format!(
-                    "SAVED {stem} / {} FRAME{}",
+                    "{action} {stem} / {} FRAME{}",
                     self.designer.monster.frame_count(),
                     if self.designer.monster.frame_count() == 1 {
                         ""
@@ -2737,10 +2781,10 @@ impl Game {
         self.designer.monster = loaded;
     }
 
-    /// A template click is an explicit "make another one like this": copy the
-    /// artwork and behaviour, but give it a fresh name so SAVE creates a new
-    /// file instead of colliding with the source. Original game monsters occupy
-    /// the first [`BUILTIN_MONSTER_COUNT`] slots; saved monsters follow them.
+    /// A template click selects a monster for editing. Original game monsters
+    /// are read-only templates, so clicking one copies it into a new work-in-
+    /// progress monster. Saved custom monsters are loaded directly so SAVE can
+    /// update the selected monster.
     fn designer_use_template(&mut self, index: usize) {
         let source = if index < BUILTIN_MONSTER_COUNT {
             custom_monster::builtin_monsters().get(index).cloned()
@@ -2752,24 +2796,26 @@ impl Game {
         let Some(source) = source else {
             return;
         };
-        let mut monster = source.clone();
-        let suffix = "_COPY";
-        let keep = 20usize.saturating_sub(suffix.len());
-        let short_name: String = source.name.chars().take(keep).collect();
-        monster.name = format!("{short_name}{suffix}");
-        self.designer.monster = monster;
-        if index >= BUILTIN_MONSTER_COUNT {
+        if index < BUILTIN_MONSTER_COUNT {
+            let mut monster = source.clone();
+            let suffix = "_COPY";
+            let keep = 20usize.saturating_sub(suffix.len());
+            let short_name: String = source.name.chars().take(keep).collect();
+            monster.name = format!("{short_name}{suffix}");
+            self.designer.monster = monster;
+            self.designer.selected_path = None;
+            self.designer.message = format!("COPIED {}", source.name);
+        } else {
             let custom_index = index - BUILTIN_MONSTER_COUNT;
             self.designer.load_index = custom_index;
             self.designer.selected_path = custom_monster::custom_monster_path(custom_index);
-        } else {
-            self.designer.selected_path = None;
+            self.designer.monster = source.clone();
+            self.designer.message = format!("EDITING {}", source.name);
         }
         self.designer.template_index = index;
         self.designer.frame_index = 0;
         self.designer.preview_time = 0.0;
         self.designer.name_focus = false;
-        self.designer.message = format!("COPIED {}", source.name);
     }
 
     fn designer_import_image(&mut self, path: &Path) {
@@ -2797,23 +2843,31 @@ impl Game {
     // -- sound generator -----------------------------------------------------
 
     pub fn sound_entry_count(&self) -> usize {
-        SOUND_COUNT + self.custom_sounds.len()
+        SOUND_COUNT + custom_sound::PRESETS.len() + self.custom_sounds.len()
     }
 
     pub fn sound_entry_label(&self, index: usize) -> String {
-        if index < SOUND_COUNT {
+        let preset_base = SOUND_COUNT;
+        let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
+        if index < preset_base {
             format!("ORIGINAL  {}", Sfx::from_index(index as u8).name())
+        } else if index < custom_base {
+            format!(
+                "PRESET  {}",
+                custom_sound::PRESETS[index - preset_base].name
+            )
         } else {
             self.custom_sounds
-                .get(index - SOUND_COUNT)
-                .map(|sound| sound.title.clone())
+                .get(index - custom_base)
+                .map(|sound| format!("CUSTOM  {}", sound.title))
                 .unwrap_or_else(|| "MISSING SOUND".to_string())
         }
     }
 
     fn selected_sound_id(&self) -> Option<String> {
+        let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
         self.custom_sounds
-            .get(self.sound_designer.selection.checked_sub(SOUND_COUNT)?)
+            .get(self.sound_designer.selection.checked_sub(custom_base)?)
             .map(|sound| sound.id.clone())
     }
 
@@ -2831,7 +2885,8 @@ impl Game {
                 .iter()
                 .position(|sound| sound.id == upper)
             {
-                self.sound_designer.selection = SOUND_COUNT + index;
+                let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
+                self.sound_designer.selection = custom_base + index;
                 return;
             }
         }
@@ -2846,7 +2901,9 @@ impl Game {
         let count = self.sound_entry_count().max(1);
         self.sound_designer.selection = self.sound_designer.selection.min(count - 1);
         let index = self.sound_designer.selection;
-        if index < SOUND_COUNT {
+        let preset_base = SOUND_COUNT;
+        let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
+        if index < preset_base {
             let sfx = Sfx::from_index(index as u8);
             if let Some((priority, samples, data)) = original_sound_for_editor(index) {
                 let score = custom_sound::score_from_data(&data);
@@ -2862,7 +2919,30 @@ impl Game {
             }
             self.sound_designer.message =
                 "ORIGINAL SELECTED - EDIT THE SCORE, THEN SAVE AS NEW".to_string();
-        } else if let Some(sound) = self.custom_sounds.get(index - SOUND_COUNT).cloned() {
+        } else if index < custom_base {
+            let preset = custom_sound::PRESETS[index - preset_base];
+            self.sound_designer.preset = index - preset_base;
+            let score = custom_sound::preset_score(
+                &preset,
+                self.sound_designer.pitch,
+                self.sound_designer.length,
+            );
+            self.sound_designer.draft = CustomSoundFile {
+                id: preset.name.to_string(),
+                path: PathBuf::new(),
+                title: preset.name.to_string(),
+                priority: preset.priority,
+                samples: preset.samples,
+                score,
+                data: custom_sound::compile_score(&custom_sound::preset_score(
+                    &preset,
+                    self.sound_designer.pitch,
+                    self.sound_designer.length,
+                ))
+                .unwrap_or_default(),
+            };
+            self.sound_designer.message = "PRESET SELECTED - PREVIEW, TWEAK, OR SAVE".to_string();
+        } else if let Some(sound) = self.custom_sounds.get(index - custom_base).cloned() {
             let score = if sound.score.is_empty() {
                 custom_sound::score_from_data(&sound.data)
             } else {
@@ -2941,6 +3021,28 @@ impl Game {
         }
     }
 
+    fn sound_designer_apply_preset(&mut self) {
+        let preset = custom_sound::PRESETS[self
+            .sound_designer
+            .preset
+            .min(custom_sound::PRESETS.len().saturating_sub(1))];
+        let score = custom_sound::preset_score(
+            &preset,
+            self.sound_designer.pitch,
+            self.sound_designer.length,
+        );
+        self.sound_designer.draft.title = preset.name.to_string();
+        self.sound_designer.draft.priority = preset.priority;
+        self.sound_designer.draft.samples = preset.samples;
+        self.sound_designer.draft.score = score;
+        match self.sound_designer_compile() {
+            Ok(()) => {
+                self.sound_designer.message = format!("{} READY - PREVIEW OR TWEAK", preset.name);
+            }
+            Err(err) => self.sound_designer.message = err.to_uppercase(),
+        }
+    }
+
     fn sound_designer_move(&mut self, delta: i32) {
         let count = self.sound_entry_count();
         if count == 0 {
@@ -2962,10 +3064,13 @@ impl Game {
     }
 
     fn sound_designer_preview_selection(&mut self) {
+        let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
         if self.sound_designer.selection < SOUND_COUNT {
             self.sounds.push(PlaySound::Builtin(Sfx::from_index(
                 self.sound_designer.selection as u8,
             )));
+        } else if self.sound_designer.selection < custom_base {
+            self.sound_designer_preview();
         } else if let Some(id) = self.selected_sound_id() {
             self.sounds.push(PlaySound::Custom(id));
         }
@@ -3028,9 +3133,12 @@ impl Game {
 
     fn sound_designer_assign_selected(&mut self) {
         let index = self.sound_designer.selection;
+        let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
         if index < SOUND_COUNT {
             let builtin = index as u8;
             self.sound_designer_assign(None, builtin);
+        } else if index < custom_base {
+            self.sound_designer.message = "SAVE PRESET AS A CUSTOM SOUND FIRST".to_string();
         } else if let Some(id) = self.selected_sound_id() {
             self.sound_designer_assign(Some(id), self.designer.monster.sound);
         }
@@ -3052,7 +3160,8 @@ impl Game {
             Ok(saved) => {
                 self.custom_sounds = custom_sound::load_all();
                 self.custom_sounds_dirty = true;
-                self.sound_designer.selection = SOUND_COUNT
+                let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
+                self.sound_designer.selection = custom_base
                     + self
                         .custom_sounds
                         .iter()
@@ -3069,8 +3178,9 @@ impl Game {
     }
 
     fn sound_designer_delete(&mut self) {
-        let Some(index) = self.sound_designer.selection.checked_sub(SOUND_COUNT) else {
-            self.sound_designer.message = "ORIGINAL SOUNDS CANNOT BE DELETED".to_string();
+        let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
+        let Some(index) = self.sound_designer.selection.checked_sub(custom_base) else {
+            self.sound_designer.message = "ONLY SAVED CUSTOM SOUNDS CAN BE DELETED".to_string();
             return;
         };
         let Some(sound) = self.custom_sounds.get(index).cloned() else {
@@ -3096,11 +3206,12 @@ impl Game {
                 }
                 self.custom_sounds = custom_sound::load_all();
                 self.custom_sounds_dirty = true;
-                self.sound_designer.selection =
-                    SOUND_COUNT + index.min(self.custom_sounds.len().saturating_sub(1));
-                if self.custom_sounds.is_empty() {
-                    self.sound_designer.selection = Sfx::TagMon as usize;
-                }
+                let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
+                self.sound_designer.selection = if self.custom_sounds.is_empty() {
+                    Sfx::TagMon as usize
+                } else {
+                    custom_base + index.min(self.custom_sounds.len().saturating_sub(1))
+                };
                 self.sound_designer_load_selection();
                 self.sound_designer.message = format!("DELETED {title}");
             }
@@ -3164,6 +3275,33 @@ impl Game {
             SoundAction::SamplesMore => {
                 self.sound_designer.field = SoundField::Samples;
                 self.sound_designer_adjust(1);
+            }
+            SoundAction::PresetLess => {
+                let count = custom_sound::PRESETS.len().max(1);
+                self.sound_designer.preset = (self.sound_designer.preset + count - 1) % count;
+                self.sound_designer.message = "PRESET SELECTED - APPLY TO BUILD IT".to_string();
+            }
+            SoundAction::PresetMore => {
+                let count = custom_sound::PRESETS.len().max(1);
+                self.sound_designer.preset = (self.sound_designer.preset + 1) % count;
+                self.sound_designer.message = "PRESET SELECTED - APPLY TO BUILD IT".to_string();
+            }
+            SoundAction::ApplyPreset => self.sound_designer_apply_preset(),
+            SoundAction::PitchLess => {
+                self.sound_designer.pitch = self.sound_designer.pitch.saturating_sub(1).max(-12);
+                self.sound_designer_apply_preset();
+            }
+            SoundAction::PitchMore => {
+                self.sound_designer.pitch = (self.sound_designer.pitch + 1).min(12);
+                self.sound_designer_apply_preset();
+            }
+            SoundAction::LengthLess => {
+                self.sound_designer.length = self.sound_designer.length.saturating_sub(1).max(1);
+                self.sound_designer_apply_preset();
+            }
+            SoundAction::LengthMore => {
+                self.sound_designer.length = (self.sound_designer.length + 1).min(8);
+                self.sound_designer_apply_preset();
             }
             SoundAction::Target => {
                 self.sound_designer.target = self.sound_designer.target.next();
@@ -7056,6 +7194,7 @@ mod tests {
     fn severity_scales_danger_and_footprint() {
         let mild = Monster::with_custom(0, 0.0, 0.0, None, 1);
         let fierce = Monster::with_custom(0, 0.0, 0.0, None, 5);
+        assert!(fierce.hp > mild.hp);
         assert!(fierce.damage > mild.damage);
         assert!(fierce.speed > mild.speed);
         assert!(fierce.size > mild.size);
@@ -7138,7 +7277,7 @@ mod tests {
     }
 
     #[test]
-    fn designer_saved_template_click_copies_without_touching_the_source() {
+    fn designer_saved_template_click_loads_for_editing() {
         let mut g = Game::new();
         g.open_designer();
         let mut source = CustomMonster::blank("SOURCE");
@@ -7160,15 +7299,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(g.designer.monster.name, "SOURCE_COPY");
+        assert_eq!(g.designer.monster.name, "SOURCE");
         assert_eq!(g.designer.monster.base_kind, 5);
         assert_eq!(g.designer.monster.get(3, 4), 12);
         assert!(!g.designer.monster.original);
         assert!(g.designer.monster.watabou);
         assert_eq!(g.designer.monster.severity, 4);
-        assert_eq!(g.custom_monsters[0].name, "SOURCE", "template is read-only");
+        assert_eq!(g.custom_monsters[0].name, "SOURCE");
         assert_eq!(g.designer.load_index, 0);
         assert_eq!(g.designer.template_index, slot);
+        assert!(g.designer.selected_path.is_some());
+        assert!(g.designer.message.contains("EDITING"));
     }
 
     #[test]

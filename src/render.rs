@@ -21,11 +21,11 @@ use crate::game::{
     DESIGNER_TEMPLATE_X, DesignerAction, DesignerOption, EDITOR_BOTTOM, EDITOR_BUTTON_Y,
     EDITOR_PALETTE_CELL, EDITOR_PANEL_W, EDITOR_PANEL_X, EDITOR_ROW_STEP, EDITOR_ROW_Y, EDITOR_TOP,
     EditorBrush, EditorRow, EditorSource, EffectKind, Game, Mode, PaintTheme, SOUND_FIELD_X,
-    SOUND_LIST_ROW_H, SOUND_LIST_X, SOUND_LIST_Y, SOUND_MARGIN, SOUND_NAME_Y, SOUND_PRIORITY_Y,
-    SOUND_SAMPLES_Y, SOUND_SCORE_Y, SOUND_WAVE_H, SOUND_WAVE_W, SOUND_WAVE_X, SOUND_WAVE_Y,
-    SoundAction, SoundField, TILE_PX, TitleRow, VIRTUAL_H, VIRTUAL_W, designer_action_rect,
-    designer_template_cell, editor_brush_at, editor_palette_cell, monster_behavior_name,
-    monster_footprint, sound_control_rect, sound_list_offset,
+    SOUND_LIST_ROW_H, SOUND_LIST_X, SOUND_LIST_Y, SOUND_MARGIN, SOUND_NAME_Y, SOUND_PITCH_Y,
+    SOUND_PRESET_Y, SOUND_PRIORITY_Y, SOUND_SAMPLES_Y, SOUND_SCORE_Y, SOUND_WAVE_H, SOUND_WAVE_W,
+    SOUND_WAVE_X, SOUND_WAVE_Y, SoundAction, SoundField, TILE_PX, TitleRow, VIRTUAL_H, VIRTUAL_W,
+    designer_action_rect, designer_template_cell, editor_brush_at, editor_palette_cell,
+    monster_behavior_name, monster_footprint, sound_control_rect, sound_list_offset,
 };
 use crate::level::{Level, T_CRACKED_FIRST, T_DOOR_H, T_DOOR_V, T_WALL_FIRST, T_WALL_LAST};
 
@@ -2439,11 +2439,128 @@ fn draw_sound_designer(game: &Game, b: &mut Batch) {
         false,
     );
 
+    let preset = crate::custom_sound::PRESETS[game
+        .sound_designer
+        .preset
+        .min(crate::custom_sound::PRESETS.len().saturating_sub(1))];
+    b.text(
+        SOUND_FIELD_X,
+        SOUND_PRESET_Y - 8.0,
+        0.75,
+        "EASY PRESET",
+        YELLOW_F,
+    );
+    for (action, text) in [
+        (SoundAction::PresetLess, "<"),
+        (SoundAction::PresetMore, ">"),
+    ] {
+        let (x, y, w, h) = sound_control_rect(action);
+        flat_control(
+            b,
+            x,
+            y,
+            w,
+            h,
+            text,
+            hover == Some(action),
+            false,
+            true,
+            false,
+            true,
+        );
+    }
+    b.text(
+        SOUND_FIELD_X + 72.0,
+        SOUND_PRESET_Y + 2.0,
+        0.8,
+        &fit_text(preset.name, 20),
+        WHITE_F,
+    );
+    let (ax, ay, aw, ah) = sound_control_rect(SoundAction::ApplyPreset);
+    flat_control(
+        b,
+        ax,
+        ay,
+        aw,
+        ah,
+        "APPLY",
+        hover == Some(SoundAction::ApplyPreset),
+        false,
+        true,
+        false,
+        true,
+    );
+    b.text(
+        SOUND_FIELD_X,
+        SOUND_PRESET_Y + 12.0,
+        0.65,
+        &fit_text(preset.hint, 44),
+        LGRAY_F,
+    );
+
+    b.text(SOUND_FIELD_X, SOUND_PITCH_Y - 8.0, 0.75, "PITCH", YELLOW_F);
+    for (action, text) in [(SoundAction::PitchLess, "<"), (SoundAction::PitchMore, ">")] {
+        let (x, y, w, h) = sound_control_rect(action);
+        flat_control(
+            b,
+            x,
+            y,
+            w,
+            h,
+            text,
+            hover == Some(action),
+            false,
+            true,
+            false,
+            true,
+        );
+    }
+    b.text(
+        SOUND_FIELD_X + 72.0,
+        SOUND_PITCH_Y + 2.0,
+        0.8,
+        &format!("{:+}", game.sound_designer.pitch),
+        WHITE_F,
+    );
+    b.text(
+        SOUND_FIELD_X + 140.0,
+        SOUND_PITCH_Y - 8.0,
+        0.75,
+        "LENGTH",
+        YELLOW_F,
+    );
+    for (action, text) in [
+        (SoundAction::LengthLess, "<"),
+        (SoundAction::LengthMore, ">"),
+    ] {
+        let (x, y, w, h) = sound_control_rect(action);
+        flat_control(
+            b,
+            x,
+            y,
+            w,
+            h,
+            text,
+            hover == Some(action),
+            false,
+            true,
+            false,
+            true,
+        );
+    }
+    b.text(
+        SOUND_FIELD_X + 214.0,
+        SOUND_PITCH_Y + 2.0,
+        0.8,
+        &game.sound_designer.length.to_string(),
+        WHITE_F,
+    );
+
     b.text(
         SOUND_FIELD_X,
         SOUND_SCORE_Y - 8.0,
         0.75,
-        "NOTE SCORE  A4:4, -:2, C#5:8, 1804:2",
+        "ADVANCED SCORE  A4:4, -:2, C#5:8",
         YELLOW_F,
     );
     flat_control(
@@ -2602,7 +2719,8 @@ fn draw_sound_designer(game: &Game, b: &mut Batch) {
             SoundAction::Delete,
             "DELETE".to_string(),
             true,
-            game.sound_designer.selection >= crate::audio::SOUND_COUNT,
+            game.sound_designer.selection
+                >= crate::audio::SOUND_COUNT + crate::custom_sound::PRESETS.len(),
         ),
         (SoundAction::Back, "BACK".to_string(), false, true),
     ];
@@ -2782,16 +2900,25 @@ mod tests {
         let label_h = 8.0 * 0.75;
         let value_h = 8.0 * 0.85;
         let value_y = |row: f32| row + (SOUND_ACTION_H - 8.0) * 0.5;
-        for (row, next) in [
-            (SOUND_NAME_Y, SOUND_SCORE_Y),
-            (SOUND_SCORE_Y, SOUND_PRIORITY_Y),
-            (SOUND_PRIORITY_Y, SOUND_SAMPLES_Y),
+        for (row, _next, next_label_y) in [
+            (SOUND_NAME_Y, SOUND_PRESET_Y, SOUND_PRESET_Y - 8.0),
+            (SOUND_PRESET_Y, SOUND_PITCH_Y, SOUND_PITCH_Y - 8.0),
+            (SOUND_PITCH_Y, SOUND_SCORE_Y, SOUND_SCORE_Y - 8.0),
+            (SOUND_SCORE_Y, SOUND_PRIORITY_Y, SOUND_PRIORITY_Y - 8.0),
+            (SOUND_PRIORITY_Y, SOUND_SAMPLES_Y, SOUND_SAMPLES_Y - 8.0),
         ] {
             let label_bottom = row - 8.0 + label_h;
             let value_top = value_y(row);
             assert!(label_bottom < value_top, "{row} value crowds its label");
+            if row == SOUND_PRESET_Y {
+                let hint_bottom = SOUND_PRESET_Y + 12.0 + 8.0 * 0.65;
+                assert!(
+                    hint_bottom <= next_label_y,
+                    "{row} preset hint overlaps the next label"
+                );
+            }
             assert!(
-                value_top + value_h <= next - 8.0,
+                value_top + value_h <= next_label_y,
                 "{row} value overlaps the next label"
             );
         }
@@ -2811,6 +2938,13 @@ mod tests {
     fn sound_controls_follow_the_shared_hit_regions() {
         let actions = [
             SoundAction::Name,
+            SoundAction::PresetLess,
+            SoundAction::PresetMore,
+            SoundAction::ApplyPreset,
+            SoundAction::PitchLess,
+            SoundAction::PitchMore,
+            SoundAction::LengthLess,
+            SoundAction::LengthMore,
             SoundAction::Score,
             SoundAction::PriorityLess,
             SoundAction::PriorityMore,
