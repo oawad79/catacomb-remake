@@ -360,6 +360,7 @@ pub enum SoundAction {
     SamplesMore,
     Target,
     Preview,
+    Import,
     Save,
     Assign,
     Delete,
@@ -730,17 +731,19 @@ pub fn sound_control_rect(action: SoundAction) -> (f32, f32, f32, f32) {
         ),
         SoundAction::Target
         | SoundAction::Preview
+        | SoundAction::Import
         | SoundAction::Save
         | SoundAction::Assign
         | SoundAction::Delete
         | SoundAction::Back => {
             let (offset, width) = match action {
-                SoundAction::Target => (0.0, 92.0),
-                SoundAction::Preview => (100.0, 72.0),
-                SoundAction::Save => (180.0, 56.0),
-                SoundAction::Assign => (244.0, 68.0),
-                SoundAction::Delete => (320.0, 68.0),
-                SoundAction::Back => (396.0, 52.0),
+                SoundAction::Target => (0.0, 88.0),
+                SoundAction::Preview => (92.0, 60.0),
+                SoundAction::Import => (156.0, 60.0),
+                SoundAction::Save => (220.0, 52.0),
+                SoundAction::Assign => (276.0, 60.0),
+                SoundAction::Delete => (340.0, 60.0),
+                SoundAction::Back => (404.0, 44.0),
                 _ => unreachable!(),
             };
             (SOUND_MARGIN + offset, SOUND_ACTION_Y, width, SOUND_ACTION_H)
@@ -750,7 +753,7 @@ pub fn sound_control_rect(action: SoundAction) -> (f32, f32, f32, f32) {
 
 /// Sound-generator control under a virtual position.
 pub fn sound_control_at(x: f32, y: f32) -> Option<SoundAction> {
-    const ACTIONS: [SoundAction; 19] = [
+    const ACTIONS: [SoundAction; 20] = [
         SoundAction::Name,
         SoundAction::PresetLess,
         SoundAction::PresetMore,
@@ -766,6 +769,7 @@ pub fn sound_control_at(x: f32, y: f32) -> Option<SoundAction> {
         SoundAction::SamplesMore,
         SoundAction::Target,
         SoundAction::Preview,
+        SoundAction::Import,
         SoundAction::Save,
         SoundAction::Assign,
         SoundAction::Delete,
@@ -1076,6 +1080,7 @@ pub struct SoundDesignerState {
     pub target: SoundTarget,
     /// Opening from MONSTER lets SAVE/ASSIGN write back to `game.designer`.
     pub return_to_designer: bool,
+    pub import_requested: bool,
     pub message: String,
 }
 
@@ -1102,6 +1107,7 @@ impl SoundDesignerState {
             length: 4,
             target: SoundTarget::Detect,
             return_to_designer: false,
+            import_requested: false,
             message: "PICK A PRESET OR TYPE A SCORE".to_string(),
         }
     }
@@ -3063,6 +3069,20 @@ impl Game {
         self.sound_designer.message = "PREVIEWING DRAFT".to_string();
     }
 
+    fn sound_designer_import_audio(&mut self, path: &Path) {
+        match custom_sound::import_audio_file(path) {
+            Ok(mut sound) => {
+                if sound.title.trim().is_empty() {
+                    sound.title = "IMPORTED".to_string();
+                }
+                self.sound_designer.draft = sound;
+                self.sound_designer.field = SoundField::Score;
+                self.sound_designer.message = "IMPORTED MP3 - PREVIEW, TWEAK, OR SAVE".to_string();
+            }
+            Err(err) => self.sound_designer.message = err.to_uppercase(),
+        }
+    }
+
     fn sound_designer_preview_selection(&mut self) {
         let custom_base = SOUND_COUNT + custom_sound::PRESETS.len();
         if self.sound_designer.selection < SOUND_COUNT {
@@ -3220,6 +3240,9 @@ impl Game {
     }
 
     fn sound_designer_update(&mut self, input: &Input) {
+        if let Some(path) = &input.dropped_file {
+            self.sound_designer_import_audio(path);
+        }
         if input.menu_up {
             self.sound_designer_move(-1);
         }
@@ -3314,6 +3337,10 @@ impl Game {
                     format!("ASSIGN TARGET: {}", self.sound_designer.target.name());
             }
             SoundAction::Preview => self.sound_designer_preview(),
+            SoundAction::Import => {
+                self.sound_designer.import_requested = true;
+                self.sound_designer.message = "CHOOSE AN MP3 FILE".to_string();
+            }
             SoundAction::Save => self.sound_designer_save(),
             SoundAction::Assign => self.sound_designer_assign_selected(),
             SoundAction::Delete => self.sound_designer_delete(),

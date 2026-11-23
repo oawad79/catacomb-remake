@@ -2704,10 +2704,11 @@ fn draw_sound_designer(game: &Game, b: &mut Batch) {
     };
     b.text(SOUND_FIELD_X, 300.0, 0.85, &fit_text(message, 76), CYAN_F);
 
-    let target_text = format!("TARGET {}", game.sound_designer.target.name());
-    let actions: [(SoundAction, String, bool, bool); 6] = [
+    let target_text = format!("TGT {}", game.sound_designer.target.name());
+    let actions: [(SoundAction, String, bool, bool); 7] = [
         (SoundAction::Target, target_text, false, true),
         (SoundAction::Preview, "PREVIEW".to_string(), false, true),
+        (SoundAction::Import, "IMPORT".to_string(), false, true),
         (SoundAction::Save, "SAVE".to_string(), false, true),
         (
             SoundAction::Assign,
@@ -2952,6 +2953,7 @@ mod tests {
             SoundAction::SamplesMore,
             SoundAction::Target,
             SoundAction::Preview,
+            SoundAction::Import,
             SoundAction::Save,
             SoundAction::Assign,
             SoundAction::Delete,

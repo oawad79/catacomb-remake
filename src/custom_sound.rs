@@ -460,6 +460,306 @@ fn divisor_note(divisor: u16) -> String {
     format!("{}{}", NAMES[(midi.rem_euclid(12)) as usize], midi / 12 - 1)
 }
 
+/// Import an MP3 file and convert it into a PC-speaker-style monophonic sound.
+/// The audio is downmixed, windowed, and pitch-detected into PIT divisors.
+pub fn import_audio_file(path: &Path) -> Result<CustomSoundFile, String> {
+    let (sample_rate, mono) = decode_audio_mono(path)?;
+    let (priority, samples, data) = audio_to_divisors(&mono, sample_rate);
+    let score = score_from_data(&data);
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "IMPORTED".to_string());
+    Ok(CustomSoundFile {
+        id: clean_id(&title),
+        path: PathBuf::new(),
+        title,
+        priority,
+        samples,
+        score,
+        data,
+    })
+}
+
+fn decode_audio_mono(path: &Path) -> Result<(u32, Vec<f32>), String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("failed to read audio {}: {e}", path.display()))?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| "audio file has no tracks".to_string())?;
+    let track_id = track.id;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| "audio sample rate unknown".to_string())?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("unsupported audio codec: {e}"))?;
+    let mut mono = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("failed to decode audio: {e}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("failed to decode audio: {e}")),
+        };
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        sample_buf.copy_interleaved_ref(decoded);
+        let samples = sample_buf.samples();
+        for frame in samples.chunks(channels) {
+            let sum: f32 = frame.iter().copied().sum();
+            mono.push(sum / channels as f32);
+        }
+        if mono.len() > sample_rate as usize * 30 {
+            mono.truncate(sample_rate as usize * 30);
+            break;
+        }
+    }
+    if mono.is_empty() {
+        return Err("audio file contained no samples".to_string());
+    }
+    Ok((sample_rate, mono))
+}
+
+fn audio_to_divisors(mono: &[f32], sample_rate: u32) -> (u8, u8, Vec<u16>) {
+    let samples_per_tick = 1u8;
+    let tick_hz = (PIT_CLOCK / 65_536.0) * samples_per_tick as f32;
+    let window = ((sample_rate as f32 / tick_hz).round() as usize).clamp(80, 8_000);
+    let hop = window;
+
+    // Normalize to a consistent amplitude for analysis.
+    let peak = mono
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max)
+        .max(1e-6);
+    let normalized: Vec<f32> = mono.iter().map(|s| (s / peak).clamp(-1.0, 1.0)).collect();
+
+    let mut rms_values = Vec::new();
+    let mut pos = 0usize;
+    while pos < normalized.len() {
+        let end = (pos + window).min(normalized.len());
+        let chunk = &normalized[pos..end];
+        let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len().max(1) as f32).sqrt();
+        rms_values.push(rms);
+        if end == normalized.len() {
+            break;
+        }
+        pos += hop;
+    }
+    let max_rms = rms_values.iter().copied().fold(0.0f32, f32::max);
+    let silence_rms = (max_rms * 0.10).max(0.015);
+
+    let mut raw: Vec<u16> = Vec::new();
+    pos = 0usize;
+    while pos < normalized.len() && raw.len() < MAX_STEPS {
+        let end = (pos + window).min(normalized.len());
+        let chunk = &normalized[pos..end];
+        let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len().max(1) as f32).sqrt();
+        if rms < silence_rms {
+            raw.push(0);
+        } else {
+            let freq = detect_pitch(chunk, sample_rate);
+            let divisor = freq.and_then(freq_to_note_divisor).unwrap_or(0);
+            raw.push(divisor);
+        }
+        if end == normalized.len() {
+            break;
+        }
+        pos += hop;
+    }
+
+    let mut data = smooth_divisors(&raw);
+    while data.last() == Some(&0) {
+        data.pop();
+    }
+    if data.is_empty() {
+        data.push(0);
+    }
+    data.truncate(MAX_STEPS);
+    data.push(u16::MAX);
+    (DEFAULT_PRIORITY, samples_per_tick, data)
+}
+
+fn freq_to_note_divisor(freq: f32) -> Option<u16> {
+    if !(55.0..=4000.0).contains(&freq) {
+        return None;
+    }
+    let midi = (69.0 + 12.0 * (freq / A4_HZ).log2()).round() as i32;
+    if !(36..=96).contains(&midi) {
+        return None;
+    }
+    let note_freq = A4_HZ * 2.0f32.powf((midi - 69) as f32 / 12.0);
+    let divisor = (PIT_CLOCK / note_freq).round().clamp(1.0, 65_534.0) as u16;
+    Some(divisor)
+}
+
+fn smooth_divisors(raw: &[u16]) -> Vec<u16> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let start = i.saturating_sub(1);
+        let end = (i + 2).min(raw.len());
+        let window = &raw[start..end];
+        let mut zeroes = 0usize;
+        for &d in window {
+            if d == 0 {
+                zeroes += 1;
+            }
+        }
+        if zeroes * 2 > window.len() {
+            out.push(0);
+            continue;
+        }
+        // Pick most common non-zero divisor in the small window.
+        let mut best = raw[i];
+        let mut best_count = 0usize;
+        for &cand in window {
+            if cand == 0 {
+                continue;
+            }
+            let count = window.iter().filter(|&&d| d == cand).count();
+            if count > best_count || (count == best_count && cand == raw[i]) {
+                best = cand;
+                best_count = count;
+            }
+        }
+        out.push(if best_count == 0 { 0 } else { best });
+    }
+    out
+}
+
+fn detect_pitch(samples: &[f32], sample_rate: u32) -> Option<f32> {
+    if samples.len() < 64 {
+        return None;
+    }
+    let mean = samples.iter().copied().sum::<f32>() / samples.len() as f32;
+    let mut buf: Vec<f32> = samples.iter().map(|s| s - mean).collect();
+
+    // Simple low-pass: one-pole moving average to reduce high-frequency noise.
+    let mut prev = buf[0];
+    for s in &mut buf {
+        prev += (*s - prev) * 0.35;
+        *s = prev;
+    }
+
+    let energy: f32 = buf.iter().map(|s| s * s).sum();
+    if energy < 1e-5 {
+        return None;
+    }
+
+    let min_freq = 70.0f32;
+    let max_freq = 1800.0f32;
+    let min_lag = ((sample_rate as f32 / max_freq).floor() as usize).max(1);
+    let max_lag = ((sample_rate as f32 / min_freq).ceil() as usize).min(buf.len() / 2);
+    if min_lag >= max_lag {
+        return None;
+    }
+
+    let mut best_lag = min_lag;
+    let mut best_corr = 0.0f32;
+    let mut second_corr = 0.0f32;
+    for lag in min_lag..=max_lag {
+        let mut corr = 0.0f32;
+        let mut norm_a = 0.0f32;
+        let mut norm_b = 0.0f32;
+        let limit = buf.len() - lag;
+        let mut i = 0usize;
+        while i < limit {
+            let a = buf[i];
+            let b = buf[i + lag];
+            corr += a * b;
+            norm_a += a * a;
+            norm_b += b * b;
+            i += 1;
+        }
+        let denom = (norm_a * norm_b).sqrt();
+        let n = if denom > 1e-9 { corr / denom } else { 0.0 };
+        if n > best_corr {
+            second_corr = best_corr;
+            best_corr = n;
+            best_lag = lag;
+        } else if n > second_corr {
+            second_corr = n;
+        }
+    }
+    // Require a clear enough periodic signal.
+    if best_corr < 0.45 || best_corr - second_corr < 0.01 {
+        return None;
+    }
+
+    // Refine lag with parabolic interpolation around the peak.
+    let refined_lag = if best_lag > min_lag && best_lag < max_lag {
+        let corr_at = |lag: usize| -> f32 {
+            let mut corr = 0.0f32;
+            let mut norm_a = 0.0f32;
+            let mut norm_b = 0.0f32;
+            let limit = buf.len() - lag;
+            for i in 0..limit {
+                let a = buf[i];
+                let b = buf[i + lag];
+                corr += a * b;
+                norm_a += a * a;
+                norm_b += b * b;
+            }
+            let denom = (norm_a * norm_b).sqrt();
+            if denom > 1e-9 { corr / denom } else { 0.0 }
+        };
+        let c1 = corr_at(best_lag - 1);
+        let c2 = corr_at(best_lag);
+        let c3 = corr_at(best_lag + 1);
+        let denom = c1 - 2.0 * c2 + c3;
+        if denom.abs() > 1e-9 {
+            (best_lag as f32 - 0.5 * (c3 - c1) / denom).clamp(min_lag as f32, max_lag as f32)
+        } else {
+            best_lag as f32
+        }
+    } else {
+        best_lag as f32
+    };
+
+    Some(sample_rate as f32 / refined_lag)
+}
+
 /// Rebuild an editable score from a divisor stream. Repeated values are run
 /// length encoded, so built-in effects show up as a compact note list too.
 pub fn score_from_data(data: &[u16]) -> String {
@@ -580,5 +880,11 @@ mod tests {
         assert_ne!(base, longer);
         assert!(compile_score(&pitched).is_ok());
         assert!(compile_score(&longer).is_ok());
+    }
+
+    #[test]
+    fn audio_import_reports_missing_file() {
+        let err = import_audio_file(Path::new("does_not_exist.mp3")).unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("failed to open"));
     }
 }

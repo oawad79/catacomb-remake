@@ -21,6 +21,7 @@ image = { version = "0.25.10", default-features = false, features = [
 raw-window-handle = "0.6.2"
 rfd = "0.18.0"
 serde_json = "1.0.145"
+symphonia = { version = "0.5.4", default-features = false, features = ["mp3"] }
 winit = "0.30.13"
 
 # The tile painter does a lot of per-pixel work at start-up and the simulation

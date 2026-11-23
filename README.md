@@ -70,7 +70,7 @@ only when its pool is empty.
 | APPLY / Name / Advanced score (generator) | Build the preset into the draft, rename it, or edit raw note/divisor score |
 | Up / Down (generator) | Select an original, preset, or saved sound from the list |
 | Left / Right (generator) | Lower/raise the focused priority or tick count |
-| PREVIEW / SAVE / ASSIGN / DELETE (generator) | Hear the draft, store it as a new sound, attach it to the monster, or remove a saved sound |
+| PREVIEW / IMPORT / SAVE / ASSIGN / DELETE (generator) | Hear the draft, import an MP3 and convert it to a PC-speaker sound, store it as a new sound, attach it to the monster, or remove a saved sound |
 | Enter (generator) | Save the current sound draft |
 | Esc (designer / generator) | Return to the previous screen |
 | Esc (editor / playtest) | Close the editor / return from a test run |
@@ -198,7 +198,9 @@ current divisor stream as a pitch waveform; its right side lists the 18 original
 approximations, not original Doom audio assets), and any saved custom sounds.
 Clicking a row loads it into the draft (originals and presets are read-only
 templates until saved as a custom sound), and PREVIEW plays the draft without
-writing a file.
+writing a file. IMPORT opens an MP3 file (or drop an MP3 into the sound designer) and converts
+it into a monophonic PC-speaker divisor sequence you can preview, tweak, save, or
+assign.
 
 For users who do not know note names, the EASY PRESET row provides ready-made
 game sounds. Pick a preset, adjust PITCH and LENGTH, and click APPLY to build a

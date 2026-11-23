@@ -441,6 +441,18 @@ impl State {
                 self.game.designer.message = "IMAGE IMPORT CANCELLED".to_string();
             }
         }
+        if std::mem::take(&mut self.game.sound_designer.import_requested)
+            && self.game.mode == game::Mode::SoundDesigner
+        {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Audio", &["mp3"])
+                .pick_file();
+            if let Some(path) = picked {
+                input.dropped_file = Some(path);
+            } else {
+                self.game.sound_designer.message = "AUDIO IMPORT CANCELLED".to_string();
+            }
+        }
         // Record activity before any scripted demo input replaces the real
         // keyboard state, otherwise the demo would keep its own idle timer
         // awake and menu interaction would still be ignored.
